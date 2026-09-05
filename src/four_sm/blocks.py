@@ -1,0 +1,141 @@
+"""Multi-layer stacked selective SSM."""
+
+from __future__ import annotations
+
+from typing import Iterator, cast
+
+import torch
+import torch.nn as nn
+
+from .core import SelectiveSSMSpikingWithConv
+
+__all__ = ["SpikingSSMBlock", "StackedSpikingSSM"]
+
+
+class SpikingSSMBlock(nn.Module):
+    """Pre-norm residual wrapper around one :class:`SelectiveSSMSpikingWithConv`."""
+
+    def __init__(
+        self,
+        d_model: int,
+        state_dim: int,
+        gate_hidden: int = 128,
+        dt_min: float = 1e-3,
+        dt_max: float = 0.2,
+        feat_dim: int = 16,
+        syn_alpha: float = 0.8,
+        gate_temp: float = 1.0,
+        lif_tau: float = 2.0,
+        lif_v_threshold: float = 1.0,
+        lif_v_reset: float = 0.0,
+        c_hidden: int = 64,
+        c_rank: int | None = None,
+        conv_kernel: int = 4,
+        dropout: float = 0.1,
+        use_z_gate: bool = False,
+    ) -> None:
+        super().__init__()
+        self.norm = nn.LayerNorm(d_model)
+        self.ssm = SelectiveSSMSpikingWithConv(
+            in_dim=d_model,
+            state_dim=state_dim,
+            gate_hidden=gate_hidden,
+            dt_min=dt_min,
+            dt_max=dt_max,
+            readout_dim=d_model,  # same dim in/out so the residual add is valid
+            feat_dim=feat_dim,
+            syn_alpha=syn_alpha,
+            gate_temp=gate_temp,
+            lif_tau=lif_tau,
+            lif_v_threshold=lif_v_threshold,
+            lif_v_reset=lif_v_reset,
+            c_hidden=c_hidden,
+            c_rank=c_rank,
+            conv_kernel=conv_kernel,
+            use_z_gate=use_z_gate,
+        )
+        self.dropout = nn.Dropout(dropout)
+
+    def reset_state(self, batch_size: int, device: torch.device | str | None = None) -> None:
+        self.ssm.reset_state(batch_size, device)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """``x``: ``[T, B, d_model]`` -> ``[T, B, d_model]``."""
+        residual = x
+        x_ssm = self.ssm.forward_vectorized(self.norm(x))
+        return residual + self.dropout(x_ssm)
+
+
+class StackedSpikingSSM(nn.Module):
+    """Stack of :class:`SpikingSSMBlock` layers with a scalar input projection.
+
+    Maps a scalar sequence (e.g. one pixel per timestep) up to ``d_model``,
+    runs it through ``n_layers`` residual SSM blocks, and returns the
+    per-timestep ``d_model``-dim hidden sequence (no classification head).
+    """
+
+    def __init__(
+        self,
+        n_layers: int = 4,
+        d_model: int = 128,
+        state_dim: int = 256,
+        gate_hidden: int = 128,
+        dt_min: float = 1e-3,
+        dt_max: float = 0.2,
+        feat_dim: int = 16,
+        syn_alpha: float = 0.8,
+        gate_temp: float = 1.0,
+        lif_tau: float = 2.0,
+        lif_v_threshold: float = 1.0,
+        lif_v_reset: float = 0.0,
+        c_hidden: int = 64,
+        c_rank: int | None = None,
+        conv_kernel: int = 4,
+        dropout: float = 0.1,
+        use_z_gate: bool = False,
+    ) -> None:
+        super().__init__()
+        self.d_model = d_model
+        self.n_layers = n_layers
+
+        self.input_proj = nn.Linear(1, d_model)
+        self.layers = nn.ModuleList(
+            [
+                SpikingSSMBlock(
+                    d_model=d_model,
+                    state_dim=state_dim,
+                    gate_hidden=gate_hidden,
+                    dt_min=dt_min,
+                    dt_max=dt_max,
+                    feat_dim=feat_dim,
+                    syn_alpha=syn_alpha,
+                    gate_temp=gate_temp,
+                    lif_tau=lif_tau,
+                    lif_v_threshold=lif_v_threshold,
+                    lif_v_reset=lif_v_reset,
+                    c_hidden=c_hidden,
+                    c_rank=c_rank,
+                    conv_kernel=conv_kernel,
+                    dropout=dropout,
+                    use_z_gate=use_z_gate,
+                )
+                for _ in range(n_layers)
+            ]
+        )
+        self.final_norm = nn.LayerNorm(d_model)
+
+    def _typed_layers(self) -> Iterator[SpikingSSMBlock]:
+        # nn.ModuleList iterates as plain nn.Module for the type checker;
+        # every element is actually a SpikingSSMBlock (built above).
+        return cast(Iterator[SpikingSSMBlock], iter(self.layers))
+
+    def reset_state(self, batch_size: int, device: torch.device | str | None = None) -> None:
+        for layer in self._typed_layers():
+            layer.reset_state(batch_size, device)
+
+    def forward_vectorized(self, seq: torch.Tensor) -> torch.Tensor:
+        """``seq``: ``[T, B, 1]`` raw scalar sequence -> ``[T, B, d_model]``."""
+        x = self.input_proj(seq)
+        for layer in self._typed_layers():
+            x = layer(x)
+        return self.final_norm(x)

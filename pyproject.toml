@@ -1,0 +1,48 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "four-sm"
+version = "0.1.0"
+description = "Selective diagonal state-space model with spiking (LIF) gates"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [{ name = "Avi Hazan" }]
+dependencies = [
+    "torch>=2.3.0",
+    "spikingjelly>=0.0.0.0.14",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "black>=24.0",
+    "isort>=5.13",
+    "flake8>=7.0",
+    "mypy>=1.9",
+]
+
+[project.urls]
+Homepage = "https://github.com/nova26/4SM"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/four_sm"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.black]
+line-length = 100
+
+[tool.isort]
+profile = "black"
+line_length = 100
+
+[tool.mypy]
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = "spikingjelly.*"
+ignore_missing_imports = true
