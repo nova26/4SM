@@ -150,16 +150,27 @@ class SelectiveSSMSpiking(nn.Module):
         beta = safe_beta(a, dt)
         return phi, beta
 
-    def _compute_gates(
-        self, xmix: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Shared gate computation for a batch of (already feature-mixed) inputs."""
-        gin = torch.sigmoid(self.gin(xmix) / self.gate_temp)
-        dt_raw = self.dt(xmix)
-        dt = F.softplus(dt_raw + self.dt_bias).clamp(min=self.dt_min, max=self.dt_max)
+    def _compute_stateless_gates(self, xmix: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """B(x) and C(x): pure functions of ``xmix`` with no recurrent memory.
+
+        Safe to evaluate for every timestep in one batched call.
+        """
         b_sel = F.softplus(self.b_in(xmix))
         c_low_rank = self.c_network(xmix)
-        return gin, dt, b_sel, c_low_rank
+        return b_sel, c_low_rank
+
+    def _compute_dynamic_gates(self, xmix_t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """gin and dt for *one* timestep.
+
+        ``self.gin``/``self.dt`` are stateful (``SpikingReadout`` carries LIF
+        membrane potential and an EMA across calls), so this must be called
+        once per timestep, in order, for the recurrence to be meaningful --
+        never on a batch of timesteps flattened together.
+        """
+        gin = torch.sigmoid(self.gin(xmix_t) / self.gate_temp)
+        dt_raw = self.dt(xmix_t)
+        dt = F.softplus(dt_raw + self.dt_bias).clamp(min=self.dt_min, max=self.dt_max)
+        return gin, dt
 
     def step(self, x_t: torch.Tensor, u_t: torch.Tensor) -> torch.Tensor:
         """One recurrent update. ``x_t``/``u_t``: ``[B, in_dim]`` -> ``[B, readout_dim]``."""
@@ -167,7 +178,8 @@ class SelectiveSSMSpiking(nn.Module):
         f = self.feat(x_t)
         xmix = torch.tanh(self.x_proj(f))
 
-        gin, dt, b_sel, c_low_rank = self._compute_gates(xmix)
+        gin, dt = self._compute_dynamic_gates(xmix)
+        b_sel, c_low_rank = self._compute_stateless_gates(xmix)
         phi, beta = self._discretize(a, dt)
 
         u_vec = self.u_proj(u_t)
@@ -179,7 +191,15 @@ class SelectiveSSMSpiking(nn.Module):
         return torch.matmul(torch.matmul(self.s, self.c_proj_left) * c_low_rank, self.c_proj_right)
 
     def forward_vectorized(self, seq: torch.Tensor) -> torch.Tensor:
-        """Vectorized forward pass for a whole sequence.
+        """Whole-sequence forward pass, equivalent to calling :meth:`step` ``T`` times.
+
+        The memoryless parts (feature extraction, B(x), C(x)) are evaluated
+        for the whole sequence in one batched call. The spiking gates
+        (``gin``, ``dt``) carry state across time, so they are advanced one
+        timestep at a time -- exactly as :meth:`step` does -- which is what
+        makes the two methods numerically equivalent. Call :meth:`reset_state`
+        with this sequence's batch size before calling this method, same as
+        for :meth:`step`.
 
         Args:
             seq: ``[T, B, in_dim]`` input sequence.
@@ -192,27 +212,24 @@ class SelectiveSSMSpiking(nn.Module):
 
         with torch.autocast(device_type=device.type, enabled=False):
             f_all = self.feat(seq_flat.float())
-            xmix_all = torch.tanh(self.x_proj(f_all))
-
-            self.gin.reset(T * B, device)
-            self.dt.reset(T * B, device)
-            gin_all, dt_all, b_sel_all, c_low_rank_all = self._compute_gates(xmix_all)
-            gin_all = gin_all.reshape(T, B, 1)
-            dt_all = dt_all.reshape(T, B, self.N)
+            xmix_all = torch.tanh(self.x_proj(f_all)).reshape(T, B, self.feat_dim)
+            b_sel_all, c_low_rank_all = self._compute_stateless_gates(
+                xmix_all.reshape(-1, self.feat_dim)
+            )
             b_sel_all = b_sel_all.reshape(T, B, self.N)
             c_low_rank_all = c_low_rank_all.reshape(T, B, self.c_rank)
 
         a = -torch.exp(self.logA)
-        phi_all, beta_all = self._discretize(a.view(1, 1, -1), dt_all)
-
         u_vec_all = self.u_proj(seq_flat).reshape(T, B, self.N)
-        b = self.b.view(1, 1, -1)
-        Bx_all = b * b_sel_all * gin_all
-        inj_all = beta_all * (Bx_all * u_vec_all)
+        b = self.b.view(1, -1)
 
         outputs = torch.empty(T, B, self.readout_dim, device=device, dtype=seq.dtype)
         for t in range(T):
-            self.s = phi_all[t] * self.s + inj_all[t]
+            gin_t, dt_t = self._compute_dynamic_gates(xmix_all[t])
+            phi_t, beta_t = self._discretize(a, dt_t)
+            Bx_t = b * b_sel_all[t] * gin_t
+            inj_t = beta_t * (Bx_t * u_vec_all[t])
+            self.s = phi_t * self.s + inj_t
             c_intermediate = torch.matmul(self.s, self.c_proj_left)
             outputs[t] = torch.matmul(c_intermediate * c_low_rank_all[t], self.c_proj_right)
         return outputs
@@ -296,7 +313,9 @@ class SelectiveSSMSpikingWithConv(SelectiveSSMSpiking):
         )
 
     def forward_vectorized(self, seq: torch.Tensor) -> torch.Tensor:
-        """
+        """Whole-sequence forward pass; see :meth:`SelectiveSSMSpiking.forward_vectorized`
+        for why the spiking gates are advanced one timestep at a time.
+
         Args:
             seq: ``[T, B, in_dim]`` input sequence.
         Returns:
@@ -311,38 +330,30 @@ class SelectiveSSMSpikingWithConv(SelectiveSSMSpiking):
 
         with torch.autocast(device_type=device.type, enabled=False):
             f_all = self.feat(seq_flat.float())
-            xmix_all = torch.tanh(self.x_proj(f_all))
-
-            self.gin.reset(T * B, device)
-            self.dt.reset(T * B, device)
-            gin_all, dt_all, b_sel_all, c_low_rank_all = self._compute_gates(xmix_all)
-            gin_all = gin_all.reshape(T, B, 1)
-            dt_all = dt_all.reshape(T, B, self.N)
+            xmix_all = torch.tanh(self.x_proj(f_all)).reshape(T, B, self.feat_dim)
+            b_sel_all, c_low_rank_all = self._compute_stateless_gates(
+                xmix_all.reshape(-1, self.feat_dim)
+            )
             b_sel_all = b_sel_all.reshape(T, B, self.N)
             c_low_rank_all = c_low_rank_all.reshape(T, B, self.c_rank)
 
-            if self.use_z_gate:
-                self.z_gate.reset(T * B, device)
-                z_all = torch.sigmoid(
-                    self.z_gate(xmix_all).reshape(T, B, self.readout_dim) / self.gate_temp
-                )
-
         a = -torch.exp(self.logA)
-        phi_all, beta_all = self._discretize(a.view(1, 1, -1), dt_all)
-
         # Injection uses the *original* (non-convolved) sequence; the conv only
         # shapes what the gates see.
         u_vec_all = self.u_proj(seq.reshape(-1, D)).reshape(T, B, self.N)
-        b = self.b.view(1, 1, -1)
-        Bx_all = b * b_sel_all * gin_all
-        inj_all = beta_all * (Bx_all * u_vec_all)
+        b = self.b.view(1, -1)
 
         outputs = torch.empty(T, B, self.readout_dim, device=device, dtype=seq.dtype)
         for t in range(T):
-            self.s = phi_all[t] * self.s + inj_all[t]
+            gin_t, dt_t = self._compute_dynamic_gates(xmix_all[t])
+            phi_t, beta_t = self._discretize(a, dt_t)
+            Bx_t = b * b_sel_all[t] * gin_t
+            inj_t = beta_t * (Bx_t * u_vec_all[t])
+            self.s = phi_t * self.s + inj_t
             c_intermediate = torch.matmul(self.s, self.c_proj_left)
             y_t = torch.matmul(c_intermediate * c_low_rank_all[t], self.c_proj_right)
             if self.use_z_gate:
-                y_t = y_t * z_all[t]
+                z_t = torch.sigmoid(self.z_gate(xmix_all[t]) / self.gate_temp)
+                y_t = y_t * z_t
             outputs[t] = y_t
         return outputs

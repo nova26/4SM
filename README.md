@@ -57,17 +57,25 @@ hidden = core.forward_vectorized(seq)  # [T, B, d_model]
 See [`examples/classify_sequence.py`](examples/classify_sequence.py) for a
 full example that adds a classification head on top of the core.
 
-### A note on `step()` vs `forward_vectorized()`
+### `step()` vs `forward_vectorized()`
 
 `SelectiveSSMSpiking.step()` (single timestep) and `forward_vectorized()`
-(whole sequence) are **not numerically identical**, by design of the
-upstream research code: `forward_vectorized()` computes the spiking gates
-for every timestep in one batched call for training throughput, so the
-gates' own internal state (`SpikingReadout`'s LIF/EMA memory) does not
-accumulate across time the way it does when `step()` is called once per
-timestep. The main SSM recurrent state (`s`) itself is identical in both
-paths. If you need gate behavior that is faithful to true sequential
-(online) inference, drive the model with `step()`.
+(whole sequence) are numerically equivalent: `forward_vectorized()` batches
+only the memoryless parts of the model (feature extraction, the selective
+`B(x)` and `C(x)` networks) across the whole sequence, but advances the
+spiking gates (`gin`, `dt`) one timestep at a time internally -- exactly the
+order `step()` uses -- so their `SpikingReadout` LIF/EMA memory carries over
+identically in both paths. `SelectiveSSMSpikingWithConv` has no `step()`
+(its causal conv needs a temporal window), so it only exposes
+`forward_vectorized()`.
+
+Earlier versions of this model computed the gates for the whole sequence in
+one batched call, which silently dropped the gates' memory across time and
+made `forward_vectorized()` diverge from `step()` by up to ~70% once the
+gates actually fired. That was fixed here; `tests/test_core.py` has a
+regression test (with the gates forced to spike, since at default init they
+output a constant and would agree by coincidence either way) that fails if
+this regresses.
 
 ## Testing
 
@@ -77,7 +85,7 @@ pytest
 
 Tests cover output shapes, gradient flow through every parameter, numerical
 stability of the state matrix, the stateful `SpikingReadout` contract, and
-the `step()`/`forward_vectorized()` relationship documented above.
+the `step()`/`forward_vectorized()` equivalence documented above.
 
 ## License
 

@@ -18,40 +18,15 @@ def test_forward_vectorized_shape_and_finite(core):
     assert torch.isfinite(out).all()
 
 
-def test_step_matches_forward_vectorized_at_first_timestep(core):
-    """Both paths start from a freshly-reset gate state, so t=0 must agree exactly."""
-    T, B = 12, 3
-    seq = torch.rand(T, B, 1)
+def test_step_matches_forward_vectorized(core):
+    """The stepwise recurrence and the vectorized batch path must agree exactly.
 
-    core.reset_state(B)
-    vectorized = core.forward_vectorized(seq)
-
-    core.reset_state(B)
-    first_step = core.step(seq[0], seq[0])
-
-    torch.testing.assert_close(vectorized[0], first_step, atol=1e-5, rtol=1e-4)
-
-
-def test_step_and_forward_vectorized_diverge_once_gates_fire(core):
-    """Documents a real, load-bearing property of the upstream model (see README):
-
-    forward_vectorized() computes every timestep's spiking gates in a single
-    batched call, so the gates' own LIF/EMA memory does not carry over between
-    timesteps the way it does when step() is called once per timestep. The two
-    paths are therefore only guaranteed to agree at t=0 (see the test above).
-    This test forces the gates to actually spike (at default init they output a
-    constant, which would make the two paths agree by coincidence, not design)
-    and asserts they diverge by t=1 as expected -- so a future change that
-    accidentally makes them agree (or a spikingjelly upgrade that changes LIF
-    statefulness) gets caught here rather than silently changing model behavior.
+    forward_vectorized() only batches the memoryless parts of the model
+    (feature extraction, B(x), C(x)); the spiking gates (gin, dt) are
+    advanced one timestep at a time internally, same as calling step() in a
+    loop, so their LIF/EMA memory carries over identically in both paths.
     """
-    with torch.no_grad():
-        core.gin.enc.weight.mul_(20.0)
-        core.gin.dec.bias.add_(0.5)
-        core.dt.enc.weight.mul_(20.0)
-        core.dt.dec.bias.add_(0.5)
-
-    T, B = 5, 3
+    T, B = 12, 3
     seq = torch.rand(T, B, 1)
 
     core.reset_state(B)
@@ -60,8 +35,34 @@ def test_step_and_forward_vectorized_diverge_once_gates_fire(core):
     core.reset_state(B)
     stepwise = torch.stack([core.step(seq[t], seq[t]) for t in range(T)], dim=0)
 
-    torch.testing.assert_close(vectorized[0], stepwise[0], atol=1e-5, rtol=1e-4)
-    assert (vectorized[1] - stepwise[1]).abs().max() > 1e-3
+    torch.testing.assert_close(vectorized, stepwise, atol=1e-5, rtol=1e-4)
+
+
+def test_step_matches_forward_vectorized_when_gates_actually_fire(core):
+    """Same as above, but with the gates forced to spike.
+
+    At default init the spiking gates never cross threshold and output a
+    constant, which would make the two paths agree by coincidence even if
+    their recurrent state handling were wrong. Forcing real spiking activity
+    here means an agreement failure can only be caused by an actual
+    step()/forward_vectorized() state-handling bug.
+    """
+    with torch.no_grad():
+        core.gin.enc.weight.mul_(20.0)
+        core.gin.dec.bias.add_(0.5)
+        core.dt.enc.weight.mul_(20.0)
+        core.dt.dec.bias.add_(0.5)
+
+    T, B = 8, 3
+    seq = torch.rand(T, B, 1)
+
+    core.reset_state(B)
+    vectorized = core.forward_vectorized(seq)
+
+    core.reset_state(B)
+    stepwise = torch.stack([core.step(seq[t], seq[t]) for t in range(T)], dim=0)
+
+    torch.testing.assert_close(vectorized, stepwise, atol=1e-5, rtol=1e-4)
 
 
 def test_state_matrix_eigenvalues_are_negative(core):
