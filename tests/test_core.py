@@ -182,6 +182,43 @@ def test_c_rank_override_changes_low_rank_projection_shape():
     assert core.c_proj_right.shape == (5, 8)
 
 
+def test_max_seq_len_changes_initial_time_constants():
+    """logA's initial log-spaced time constants span [1, max_seq_len] steps;
+    changing max_seq_len must actually change that initialization, not be
+    silently ignored."""
+    torch.manual_seed(0)
+    default = SelectiveSSMSpiking(in_dim=1, state_dim=16, feat_dim=4, readout_dim=4)
+    torch.manual_seed(0)
+    custom = SelectiveSSMSpiking(
+        in_dim=1, state_dim=16, feat_dim=4, readout_dim=4, max_seq_len=100.0
+    )
+    assert not torch.allclose(default.logA, custom.logA)
+
+
+def test_tiny_state_dim_does_not_crash():
+    """c_rank defaults to min(128, state_dim // 2), which used to divide by
+    zero at init (1.0 / sqrt(c_rank)) for state_dim in {0, 1}. It must fall
+    back to at least rank 1 instead."""
+    core = SelectiveSSMSpiking(in_dim=1, state_dim=1, feat_dim=4, readout_dim=4)
+    assert core.c_rank == 1
+    core.reset_state(2)
+    out = core.forward_vectorized(torch.rand(5, 2, 1))
+    assert torch.isfinite(out).all()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="needs a CUDA device to exercise device=0"
+)
+def test_reset_state_accepts_int_device_zero(core):
+    """device=0 is an ordinary way to name the first CUDA device. A prior
+    `device or self.s.device` implementation treated int 0 as falsy and
+    silently placed state on the wrong device instead of cuda:0."""
+    core.reset_state(2, device=0)
+    assert core.s.device.type == "cuda"
+    assert core.gin.syn_state.device.type == "cuda"
+    assert core.dt.syn_state.device.type == "cuda"
+
+
 def test_state_dict_keys_are_stable(core):
     """Guards checkpoint compatibility: a refactor that silently renames a
     parameter/buffer would otherwise only be noticed when loading old weights.

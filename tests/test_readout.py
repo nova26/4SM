@@ -17,6 +17,18 @@ def test_batch_size_mismatch_raises():
         readout(torch.randn(3, 8))
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="needs a CUDA device to exercise device=0"
+)
+def test_reset_accepts_int_device_zero():
+    """device=0 is an ordinary way to name the first CUDA device. A prior
+    `device or next(self.parameters()).device` implementation treated int 0
+    as falsy and silently placed syn_state on the wrong device."""
+    readout = SpikingReadout(in_dim=4, hidden=8, out_dim=2)
+    readout.reset(batch_size=3, device=0)
+    assert readout.syn_state.device.type == "cuda"
+
+
 def test_output_shape_and_finite():
     readout = SpikingReadout(in_dim=8, hidden=16, out_dim=4)
     readout.reset(batch_size=5)

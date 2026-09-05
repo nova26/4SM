@@ -52,6 +52,7 @@ class SelectiveSSMSpiking(nn.Module):
         lif_v_reset: float = 0.0,
         c_hidden: int = 64,
         c_rank: int | None = None,
+        max_seq_len: float = 784.0,
     ) -> None:
         super().__init__()
         self.in_dim = in_dim
@@ -61,7 +62,7 @@ class SelectiveSSMSpiking(nn.Module):
         self.gate_temp = gate_temp
         self.feat_dim = feat_dim
 
-        self._init_state_matrix()
+        self._init_state_matrix(max_seq_len)
         self._init_selective_b(feat_dim)
         self._init_selective_c(feat_dim, c_hidden, c_rank)
 
@@ -105,10 +106,16 @@ class SelectiveSSMSpiking(nn.Module):
         self.s: torch.Tensor
         self.register_buffer("s", torch.zeros(1, self.N), persistent=False)
 
-    def _init_state_matrix(self) -> None:
+    def _init_state_matrix(self, max_seq_len: float) -> None:
+        """Log-spaced initial time constants from 1 step up to ``max_seq_len``
+        steps, so the state dimensions start out covering timescales relevant
+        to sequences of roughly this length. Defaults to 784 (28x28 pixels,
+        the original pMNIST use case) for backward compatibility; pass the
+        actual sequence length for other tasks.
+        """
         taus = torch.logspace(
             start=torch.log10(torch.tensor(1.0)),
-            end=torch.log10(torch.tensor(784.0)),
+            end=torch.log10(torch.tensor(float(max_seq_len))),
             steps=self.N,
         )
         lambdas = torch.clamp(-1.0 / taus, max=-1e-4)
@@ -124,7 +131,7 @@ class SelectiveSSMSpiking(nn.Module):
             nn.init.constant_(self.b_in.bias, float(softplus_inv(torch.tensor(1.0))))
 
     def _init_selective_c(self, feat_dim: int, c_hidden: int, c_rank: int | None) -> None:
-        self.c_rank = c_rank if c_rank is not None else min(128, self.N // 2)
+        self.c_rank = c_rank if c_rank is not None else max(1, min(128, self.N // 2))
         self.c_network = nn.Sequential(
             nn.Linear(feat_dim, c_hidden, bias=True),
             nn.LayerNorm(c_hidden),
@@ -140,8 +147,11 @@ class SelectiveSSMSpiking(nn.Module):
             nn.init.normal_(last_linear.weight, std=1.0 / math.sqrt(self.c_rank))
             nn.init.zeros_(last_linear.bias)
 
-    def reset_state(self, batch_size: int, device: torch.device | str | None = None) -> None:
-        self.s = torch.zeros(batch_size, self.N, device=device or self.s.device)
+    def reset_state(self, batch_size: int, device: torch.device | str | int | None = None) -> None:
+        # `device if ... is not None` (not `device or ...`): device 0 is a normal,
+        # common way to name a CUDA device and must not be treated as falsy.
+        dev = device if device is not None else self.s.device
+        self.s = torch.zeros(batch_size, self.N, device=dev)
         self.gin.reset(batch_size, device)
         self.dt.reset(batch_size, device)
 
@@ -260,6 +270,7 @@ class SelectiveSSMSpikingWithConv(SelectiveSSMSpiking):
         c_rank: int | None = None,
         conv_kernel: int = 4,
         use_z_gate: bool = False,
+        max_seq_len: float = 784.0,
     ) -> None:
         super().__init__(
             in_dim=in_dim,
@@ -276,6 +287,7 @@ class SelectiveSSMSpikingWithConv(SelectiveSSMSpiking):
             lif_v_reset=lif_v_reset,
             c_hidden=c_hidden,
             c_rank=c_rank,
+            max_seq_len=max_seq_len,
         )
         self.conv_kernel = conv_kernel
         self.use_z_gate = use_z_gate
@@ -300,7 +312,7 @@ class SelectiveSSMSpikingWithConv(SelectiveSSMSpiking):
             with torch.no_grad():
                 nn.init.constant_(self.z_gate.dec.bias, 0.0)
 
-    def reset_state(self, batch_size: int, device: torch.device | str | None = None) -> None:
+    def reset_state(self, batch_size: int, device: torch.device | str | int | None = None) -> None:
         super().reset_state(batch_size, device)
         if self.use_z_gate:
             self.z_gate.reset(batch_size, device)

@@ -40,8 +40,10 @@ class SpikingReadout(nn.Module):
         self.syn_alpha = syn_alpha
         self.syn_state: torch.Tensor | None = None
 
-    def reset(self, batch_size: int, device: torch.device | str | None = None) -> None:
-        dev = device or next(self.parameters()).device
+    def reset(self, batch_size: int, device: torch.device | str | int | None = None) -> None:
+        # `device if ... is not None` (not `device or ...`): device 0 is a normal,
+        # common way to name a CUDA device and must not be treated as falsy.
+        dev = device if device is not None else next(self.parameters()).device
         functional.reset_net(self.lif)
         self.syn_state = torch.zeros(batch_size, self.dec.out_features, device=dev)
 

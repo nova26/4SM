@@ -33,6 +33,7 @@ class SpikingSSMBlock(nn.Module):
         conv_kernel: int = 4,
         dropout: float = 0.1,
         use_z_gate: bool = False,
+        max_seq_len: float = 784.0,
     ) -> None:
         super().__init__()
         self.norm = nn.LayerNorm(d_model)
@@ -53,10 +54,11 @@ class SpikingSSMBlock(nn.Module):
             c_rank=c_rank,
             conv_kernel=conv_kernel,
             use_z_gate=use_z_gate,
+            max_seq_len=max_seq_len,
         )
         self.dropout = nn.Dropout(dropout)
 
-    def reset_state(self, batch_size: int, device: torch.device | str | None = None) -> None:
+    def reset_state(self, batch_size: int, device: torch.device | str | int | None = None) -> None:
         self.ssm.reset_state(batch_size, device)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -93,6 +95,7 @@ class StackedSpikingSSM(nn.Module):
         conv_kernel: int = 4,
         dropout: float = 0.1,
         use_z_gate: bool = False,
+        max_seq_len: float = 784.0,
     ) -> None:
         super().__init__()
         self.d_model = d_model
@@ -118,6 +121,7 @@ class StackedSpikingSSM(nn.Module):
                     conv_kernel=conv_kernel,
                     dropout=dropout,
                     use_z_gate=use_z_gate,
+                    max_seq_len=max_seq_len,
                 )
                 for _ in range(n_layers)
             ]
@@ -129,7 +133,7 @@ class StackedSpikingSSM(nn.Module):
         # every element is actually a SpikingSSMBlock (built above).
         return cast(Iterator[SpikingSSMBlock], iter(self.layers))
 
-    def reset_state(self, batch_size: int, device: torch.device | str | None = None) -> None:
+    def reset_state(self, batch_size: int, device: torch.device | str | int | None = None) -> None:
         for layer in self._typed_layers():
             layer.reset_state(batch_size, device)
 

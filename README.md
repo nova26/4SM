@@ -57,6 +57,20 @@ hidden = core.forward_vectorized(seq)  # [T, B, d_model]
 See [`examples/classify_sequence.py`](examples/classify_sequence.py) for a
 full example that adds a classification head on top of the core.
 
+`max_seq_len` (default `784`, i.e. 28x28 pMNIST) sets the range of initial
+state time constants (log-spaced from 1 to `max_seq_len` steps). Pass your
+actual sequence length for other tasks -- e.g.
+`StackedSpikingSSM(..., max_seq_len=16000)` for a 1-second audio stream at
+16kHz -- rather than leaving it at the pMNIST default.
+
+### Known rough edges
+
+- `state_dim=1` is now handled (`c_rank` floors at 1 instead of dividing by
+  zero at init), but a state dimension that small has no real representational
+  capacity; it's a degenerate-input guard, not a usable configuration.
+- `reset_state(..., device=0)` and `SpikingReadout.reset(..., device=0)`
+  correctly treat device index `0` as "cuda:0", not as "no device given".
+
 ### `step()` vs `forward_vectorized()`
 
 `SelectiveSSMSpiking.step()` (single timestep) and `forward_vectorized()`
