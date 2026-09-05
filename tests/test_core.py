@@ -111,3 +111,113 @@ def test_with_conv_variant_step_not_supported():
     conv_core = SelectiveSSMSpikingWithConv(in_dim=1, state_dim=8, feat_dim=4, readout_dim=4)
     with pytest.raises(NotImplementedError):
         conv_core.step(torch.zeros(1, 1), torch.zeros(1, 1))
+
+
+def test_with_conv_gradients_flow_to_all_parameters():
+    conv_core = SelectiveSSMSpikingWithConv(
+        in_dim=1, state_dim=16, gate_hidden=8, readout_dim=4, feat_dim=8, use_z_gate=True
+    )
+    B = 3
+    seq = torch.rand(7, B, 1)
+    conv_core.reset_state(B)
+    out = conv_core.forward_vectorized(seq)
+    out.sum().backward()
+    missing = [name for name, p in conv_core.named_parameters() if p.grad is None]
+    assert not missing, f"parameters with no gradient: {missing}"
+
+
+def test_batch_independence(core):
+    """No batch-mixing operation (e.g. batchnorm) should exist in this model:
+    stacking two sequences into one batch must give the same per-sequence
+    output as running them one at a time."""
+    T = 9
+    seq_a = torch.rand(T, 1, 1)
+    seq_b = torch.rand(T, 1, 1)
+    batched = torch.cat([seq_a, seq_b], dim=1)  # [T, 2, 1]
+
+    core.reset_state(2)
+    out_batched = core.forward_vectorized(batched)
+
+    core.reset_state(1)
+    out_a = core.forward_vectorized(seq_a)
+    core.reset_state(1)
+    out_b = core.forward_vectorized(seq_b)
+
+    torch.testing.assert_close(out_batched[:, 0], out_a[:, 0], atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(out_batched[:, 1], out_b[:, 0], atol=1e-5, rtol=1e-4)
+
+
+def test_with_conv_variant_is_causal():
+    """Output at timestep t must not depend on inputs at t' > t: changing only
+    the last timestep of the sequence must leave every earlier output alone."""
+    conv_core = SelectiveSSMSpikingWithConv(
+        in_dim=1, state_dim=16, gate_hidden=8, readout_dim=4, feat_dim=8, conv_kernel=4
+    )
+    T, B = 10, 2
+    seq = torch.rand(T, B, 1)
+    seq_changed_future = seq.clone()
+    seq_changed_future[-1] = torch.rand(B, 1)  # perturb only the final timestep
+
+    conv_core.reset_state(B)
+    out_a = conv_core.forward_vectorized(seq)
+    conv_core.reset_state(B)
+    out_b = conv_core.forward_vectorized(seq_changed_future)
+
+    torch.testing.assert_close(out_a[:-1], out_b[:-1])
+
+
+def test_single_timestep_sequence(core):
+    """T=1 is a degenerate but valid sequence length."""
+    B = 2
+    core.reset_state(B)
+    out = core.forward_vectorized(torch.rand(1, B, 1))
+    assert out.shape == (1, B, 8)
+    assert torch.isfinite(out).all()
+
+
+def test_c_rank_override_changes_low_rank_projection_shape():
+    core = SelectiveSSMSpiking(in_dim=1, state_dim=32, feat_dim=8, readout_dim=8, c_rank=5)
+    assert core.c_rank == 5
+    assert core.c_proj_left.shape == (32, 5)
+    assert core.c_proj_right.shape == (5, 8)
+
+
+def test_state_dict_keys_are_stable(core):
+    """Guards checkpoint compatibility: a refactor that silently renames a
+    parameter/buffer would otherwise only be noticed when loading old weights.
+    Note "s" (the recurrent state) is intentionally absent: it's registered
+    with persistent=False since it's batch-size dependent, not a learned weight.
+    """
+    expected = {
+        "logA",
+        "b",
+        "b_in.weight",
+        "b_in.bias",
+        "c_network.0.weight",
+        "c_network.0.bias",
+        "c_network.1.weight",
+        "c_network.1.bias",
+        "c_network.3.weight",
+        "c_network.3.bias",
+        "c_proj_left",
+        "c_proj_right",
+        "feat.0.weight",
+        "feat.0.bias",
+        "feat.2.weight",
+        "feat.2.bias",
+        "x_proj.weight",
+        "x_proj.bias",
+        "gin.enc.weight",
+        "gin.enc.bias",
+        "gin.dec.weight",
+        "gin.dec.bias",
+        "dt.enc.weight",
+        "dt.enc.bias",
+        "dt.dec.weight",
+        "dt.dec.bias",
+        "dt_bias",
+        "u_proj.weight",
+        "u_proj.bias",
+    }
+    assert set(core.state_dict().keys()) == expected
+    assert "s" not in core.state_dict()

@@ -14,6 +14,18 @@ def test_spiking_ssm_block_shape_and_residual():
     assert torch.isfinite(out).all()
 
 
+def test_spiking_ssm_block_gradients_flow():
+    d_model = 8
+    block = SpikingSSMBlock(d_model=d_model, state_dim=16, gate_hidden=8, feat_dim=8)
+    B = 3
+    x = torch.randn(9, B, d_model)
+    block.reset_state(B)
+    out = block(x)
+    out.sum().backward()
+    missing = [name for name, p in block.named_parameters() if p.grad is None]
+    assert not missing, f"parameters with no gradient: {missing}"
+
+
 def test_stacked_spiking_ssm_shape():
     d_model = 10
     model = StackedSpikingSSM(n_layers=2, d_model=d_model, state_dim=16, gate_hidden=8, feat_dim=8)
@@ -46,3 +58,61 @@ def test_stacked_spiking_ssm_with_z_gate():
     out = model.forward_vectorized(seq)
     assert out.shape == (7, B, 8)
     assert torch.isfinite(out).all()
+
+
+def test_stacked_spiking_ssm_is_causal():
+    """Output at timestep t must not depend on inputs at t' > t."""
+    model = StackedSpikingSSM(n_layers=2, d_model=8, state_dim=16, gate_hidden=8, feat_dim=8)
+    model.eval()  # dropout would otherwise make the two runs incomparable
+    T, B = 10, 2
+    seq = torch.rand(T, B, 1)
+    seq_changed_future = seq.clone()
+    seq_changed_future[-1] = torch.rand(B, 1)
+
+    model.reset_state(B)
+    out_a = model.forward_vectorized(seq)
+    model.reset_state(B)
+    out_b = model.forward_vectorized(seq_changed_future)
+
+    torch.testing.assert_close(out_a[:-1], out_b[:-1])
+
+
+def test_stacked_spiking_ssm_batch_independence():
+    """Running two sequences together in a batch must match running them
+    separately -- no LayerNorm or other op in the stack should mix samples."""
+    model = StackedSpikingSSM(
+        n_layers=2, d_model=8, state_dim=16, gate_hidden=8, feat_dim=8, dropout=0.0
+    )
+    model.eval()
+    T = 8
+    seq_a = torch.rand(T, 1, 1)
+    seq_b = torch.rand(T, 1, 1)
+    batched = torch.cat([seq_a, seq_b], dim=1)
+
+    model.reset_state(2)
+    out_batched = model.forward_vectorized(batched)
+
+    model.reset_state(1)
+    out_a = model.forward_vectorized(seq_a)
+    model.reset_state(1)
+    out_b = model.forward_vectorized(seq_b)
+
+    torch.testing.assert_close(out_batched[:, 0], out_a[:, 0], atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(out_batched[:, 1], out_b[:, 0], atol=1e-5, rtol=1e-4)
+
+
+def test_stacked_spiking_ssm_eval_mode_is_deterministic():
+    """model.eval() must disable dropout's randomness for reproducible inference."""
+    model = StackedSpikingSSM(
+        n_layers=2, d_model=8, state_dim=16, gate_hidden=8, feat_dim=8, dropout=0.5
+    )
+    model.eval()
+    B = 2
+    seq = torch.rand(6, B, 1)
+
+    model.reset_state(B)
+    out1 = model.forward_vectorized(seq)
+    model.reset_state(B)
+    out2 = model.forward_vectorized(seq)
+
+    torch.testing.assert_close(out1, out2)
