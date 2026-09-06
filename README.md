@@ -226,6 +226,50 @@ most of the practical impact of a raw gradient-magnitude mismatch. Not
 enough evidence to justify shipping a custom optimizer/param-group utility
 for this on its own.
 
+## Performance: forward_vectorized is loop-bound -- and compilable
+
+Profiling `forward_vectorized` at real pMNIST scale (T=784, batch 64, on a
+GPU, inference-mode timing under `torch.no_grad()` throughout this section,
+all numbers from one consistent measurement pass) found that **99.7% of its
+time is spent in the per-timestep loop** (561ms of a 563ms total forward
+call) -- unavoidable in eager mode, since the spiking gates carry state
+across time and can't be batched the way the memoryless parts (`feat`,
+`x_proj`, `b_in`, `c_network`) are. At ~715 microseconds per step for what
+should be microseconds of actual GPU compute, this is overhead-bound: dozens
+of tiny CUDA kernel launches per step, 784 times.
+
+`torch.compile`-ing the *whole* loop is impractical -- dynamo unrolls it,
+so tracing a 784-iteration graph didn't finish in a reasonable time. But the
+loop body is exposed as its own method, `_step_from_precomputed`, precisely
+so you can compile *that* instead (a small, fixed-shape function, not the
+loop around it):
+
+```python
+core = StackedSpikingSSM(...)  # or SelectiveSSMSpiking / SelectiveSSMSpikingWithConv
+for layer in core.layers:  # or just `core._step_from_precomputed` for a bare layer
+    layer.ssm._step_from_precomputed = torch.compile(layer.ssm._step_from_precomputed)
+```
+
+Measured on the actual shipped method (not a rewrite) at T=784, batch 64,
+same run as above: **563ms -> 228ms per forward call (2.47x), ~1.6s
+one-time compile cost**, with output matching eager to `~8e-5` (expected
+floating-point difference from kernel fusion, not a correctness issue --
+`tests/test_core.py::test_step_from_precomputed_is_compilable_and_matches_eager`
+checks this holds, skipped when no GPU is available). These are single-GPU,
+single-run numbers from one machine, not a multi-seed benchmark suite --
+treat the ~2.5x as directional, not a guarantee for your hardware/shapes.
+
+`torch.compile(..., mode="reduce-overhead")` would go further via CUDA
+graphs, but conflicts out of the box with this model's stateful
+`self.s`/`syn_state` reassignment pattern (`RuntimeError: accessing tensor
+output of CUDAGraphs that has been overwritten...`) -- fixable, but it needs
+`torch.compiler.cudagraph_mark_step_begin()` calls and/or switching those
+attributes to static buffers updated via `.copy_()`, which wasn't attempted
+here. The original `selectivespiking` research codebase this was extracted
+from has a documented `--enable-cudagraphs` training flag, so a full CUDA
+graph capture of this exact bottleneck is known to be worth pursuing if
+`torch.compile` alone isn't enough for your use case.
+
 ## Testing
 
 ```bash

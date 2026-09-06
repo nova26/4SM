@@ -283,3 +283,32 @@ def test_state_dict_keys_are_stable(core):
     }
     assert set(core.state_dict().keys()) == expected
     assert "s" not in core.state_dict()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="torch.compile perf path is GPU-oriented")
+def test_step_from_precomputed_is_compilable_and_matches_eager(core):
+    """_step_from_precomputed exists specifically to be torch.compile-able:
+    forward_vectorized spends >99% of its time in this per-timestep loop
+    (profiled at T=784), and compiling just this method (not the whole
+    unrolled loop, which is impractically slow to trace) measured a ~2.5x
+    speedup with negligible one-time compile cost. This isn't a timing
+    assertion (unreliable across CI hardware) -- just confirms compiling it
+    doesn't break and stays numerically close to eager."""
+    device = torch.device("cuda")
+    core = core.to(device)
+    compiled = SelectiveSSMSpiking(
+        in_dim=1, state_dim=32, gate_hidden=16, readout_dim=8, feat_dim=8
+    ).to(device)
+    compiled.load_state_dict(core.state_dict())
+    compiled._step_from_precomputed = torch.compile(compiled._step_from_precomputed)
+
+    T, B = 20, 4
+    seq = torch.rand(T, B, 1, device=device)
+
+    core.reset_state(B, device=device)
+    compiled.reset_state(B, device=device)
+    with torch.no_grad():
+        out_eager = core.forward_vectorized(seq)
+        out_compiled = compiled.forward_vectorized(seq)
+
+    torch.testing.assert_close(out_eager, out_compiled, atol=1e-3, rtol=1e-3)
