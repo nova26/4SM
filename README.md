@@ -152,6 +152,35 @@ shapes, so it doesn't affect loading existing trained checkpoints.
 lock this in across seeds, for both a bare layer and a full
 `StackedSpikingSSM`.
 
+### The same audit, extended to every other parameter
+
+Patching each gate's own encoder treats a symptom, not the root cause: all
+four selective mechanisms (`gin`, `dt`, `b_in`, `c_network`) read the same
+upstream signal, `xmix = tanh(x_proj(feat(x)))`. Auditing it directly (mean,
+std, and saturation fraction of every intermediate tensor at default init)
+found that `feat`/`x_proj` use plain, uncalibrated `nn.Linear` init and
+produce `xmix` with std ~0.2 -- 0% of values ever exceed `|x|=0.9`, so `tanh`
+is barely engaged at all. That's the shared reason `gin`/`dt` were starved in
+the first place.
+
+Nothing *else* audited showed the same hard-collapse pathology, though --
+and the reason is structural: `logA` (log-spaced, standard HiPPO/S4/Mamba-
+style init), `b_in`/`dt_bias` (already hand-calibrated by the original
+authors via `softplus_inv`), and `c_network`'s `SiLU`/`LayerNorm` layers
+(0.03% dead units) all use *smooth* nonlinearities with gradients that are
+small-but-nonzero everywhere, even when "saturated." Only the LIF neuron's
+hard spiking threshold creates the exact-zero-forever gradient trap that made
+`gin`/`dt` special -- a soft under-scaled signal elsewhere is a slower-training
+concern, not a permanently-stuck one.
+
+Fixed at the source with a `feature_gain` constructor param (default `3.0`,
+same threading as the params above): scales `x_proj`'s weight/bias so `xmix`'s
+std roughly doubles (to ~0.5, chosen the same way -- sweeping seeds until
+saturation stayed negligible) instead of patching only the gates that happened
+to be the most visibly broken consumer of a weak shared signal.
+`tests/test_core.py::test_feature_gain_engages_tanh_range_without_saturating`
+locks this in.
+
 ## Testing
 
 ```bash

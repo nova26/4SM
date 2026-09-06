@@ -55,6 +55,7 @@ class SelectiveSSMSpiking(nn.Module):
         max_seq_len: float = 784.0,
         gate_enc_gain: float = 4.0,
         gate_enc_bias: float = 1.0,
+        feature_gain: float = 3.0,
     ) -> None:
         super().__init__()
         self.in_dim = in_dim
@@ -75,6 +76,18 @@ class SelectiveSSMSpiking(nn.Module):
             nn.SiLU(),
         )
         self.x_proj = nn.Linear(feat_dim, feat_dim, bias=True)
+        with torch.no_grad():
+            # PyTorch's default Linear init, compounded through feat's two
+            # layers, leaves `xmix = tanh(x_proj(feat(x)))` with std ~0.2 and
+            # essentially never engaging tanh's nonlinearity (measured: 0% of
+            # values exceed |x|=0.9). Every downstream selective mechanism
+            # (gin, dt, b_in, c_network) reads xmix, so this is the shared
+            # root of why they all start with a weak signal. Scaling x_proj
+            # (the last linear layer before tanh) raises xmix's std to ~0.5
+            # with negligible saturation, chosen by sweeping across seeds --
+            # see the README.
+            self.x_proj.weight.mul_(feature_gain)
+            self.x_proj.bias.mul_(feature_gain)
 
         self.gin = SpikingReadout(
             feat_dim,
@@ -298,6 +311,7 @@ class SelectiveSSMSpikingWithConv(SelectiveSSMSpiking):
         max_seq_len: float = 784.0,
         gate_enc_gain: float = 4.0,
         gate_enc_bias: float = 1.0,
+        feature_gain: float = 3.0,
     ) -> None:
         super().__init__(
             in_dim=in_dim,
@@ -317,6 +331,7 @@ class SelectiveSSMSpikingWithConv(SelectiveSSMSpiking):
             max_seq_len=max_seq_len,
             gate_enc_gain=gate_enc_gain,
             gate_enc_bias=gate_enc_bias,
+            feature_gain=feature_gain,
         )
         self.conv_kernel = conv_kernel
         self.use_z_gate = use_z_gate

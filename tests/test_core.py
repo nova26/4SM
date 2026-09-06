@@ -195,6 +195,31 @@ def test_max_seq_len_changes_initial_time_constants():
     assert not torch.allclose(default.logA, custom.logA)
 
 
+def test_feature_gain_engages_tanh_range_without_saturating():
+    """xmix = tanh(x_proj(feat(x))) used to have std ~0.2 with PyTorch's
+    default Linear init (0% of values ever exceeding |x|=0.9), starving every
+    downstream selective mechanism (gin, dt, b_in, c_network) of signal --
+    the shared root cause behind the gate-collapse fix in _warm_start_gate.
+    feature_gain scales x_proj so xmix's std roughly doubles, without
+    pushing meaningfully into tanh's saturated region."""
+    seq = torch.rand(50, 8, 1)
+    for seed in range(5):
+        torch.manual_seed(seed)
+        default_gain = SelectiveSSMSpiking(
+            in_dim=1, state_dim=32, feat_dim=8, readout_dim=8, feature_gain=1.0
+        )
+        torch.manual_seed(seed)
+        core = SelectiveSSMSpiking(in_dim=1, state_dim=32, feat_dim=8, readout_dim=8)
+
+        with torch.no_grad():
+            seq_flat = seq.reshape(-1, 1)
+            xmix_weak = torch.tanh(default_gain.x_proj(default_gain.feat(seq_flat)))
+            xmix = torch.tanh(core.x_proj(core.feat(seq_flat)))
+
+        assert xmix.std() > 1.5 * xmix_weak.std(), f"seed={seed}: gain didn't meaningfully help"
+        assert (xmix.abs() > 0.95).float().mean() < 0.1, f"seed={seed}: over-saturated"
+
+
 def test_tiny_state_dim_does_not_crash():
     """c_rank defaults to min(128, state_dim // 2), which used to divide by
     zero at init (1.0 / sqrt(c_rank)) for state_dim in {0, 1}. It must fall

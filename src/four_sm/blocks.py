@@ -36,6 +36,7 @@ class SpikingSSMBlock(nn.Module):
         max_seq_len: float = 784.0,
         gate_enc_gain: float = 4.0,
         gate_enc_bias: float = 1.0,
+        feature_gain: float = 3.0,
     ) -> None:
         super().__init__()
         self.norm = nn.LayerNorm(d_model)
@@ -59,6 +60,7 @@ class SpikingSSMBlock(nn.Module):
             max_seq_len=max_seq_len,
             gate_enc_gain=gate_enc_gain,
             gate_enc_bias=gate_enc_bias,
+            feature_gain=feature_gain,
         )
         self.dropout = nn.Dropout(dropout)
 
@@ -102,6 +104,7 @@ class StackedSpikingSSM(nn.Module):
         max_seq_len: float = 784.0,
         gate_enc_gain: float = 4.0,
         gate_enc_bias: float = 1.0,
+        feature_gain: float = 3.0,
     ) -> None:
         super().__init__()
         self.d_model = d_model
@@ -130,6 +133,7 @@ class StackedSpikingSSM(nn.Module):
                     max_seq_len=max_seq_len,
                     gate_enc_gain=gate_enc_gain,
                     gate_enc_bias=gate_enc_bias,
+                    feature_gain=feature_gain,
                 )
                 for _ in range(n_layers)
             ]
