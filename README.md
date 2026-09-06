@@ -9,6 +9,21 @@ This repo packages the core model architecture only (no training loop,
 dataset loaders, or experiment scripts) — extracted and cleaned up from the
 `selectivespiking` research codebase for standalone reuse.
 
+Reference implementation for:
+
+> Hazan, Avi, Shlomo Greenberg, and Elishai Ezra Tsur. "4SM: Selective
+> Spiking State Space Models for Neuromorphic Sequence Learning."
+> *Proceedings of the International Conference on Neuromorphic Systems.* 2026.
+
+```bibtex
+@inproceedings{hazan20264sm,
+  title     = {4SM: Selective Spiking State Space Models for Neuromorphic Sequence Learning},
+  author    = {Hazan, Avi and Greenberg, Shlomo and Ezra Tsur, Elishai},
+  booktitle = {Proceedings of the International Conference on Neuromorphic Systems},
+  year      = {2026}
+}
+```
+
 ## Install
 
 ```bash
