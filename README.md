@@ -181,6 +181,51 @@ to be the most visibly broken consumer of a weak shared signal.
 `tests/test_core.py::test_feature_gain_engages_tanh_range_without_saturating`
 locks this in.
 
+### A further audit: dt clamp saturation, long-range gradients, and depth
+
+Three more things worth knowing, found by actually measuring rather than
+guessing:
+
+**dt saturation is real and was likely masked by the collapse bug.**
+`dt = softplus(dt_raw + dt_bias).clamp(dt_min, dt_max)` -- once a state
+dimension's dt sits at either clamp boundary, `.clamp()`'s gradient there is
+*exactly* zero with respect to `dt_raw`, so that dimension stops responding
+to input (loses its selective timestep) for as long as it stays saturated.
+Training a small model for 500 steps on a toy task showed 3-15% of dt values
+already sitting at `dt_max` -- and this was probably invisible before the
+gate-collapse fix, since a permanently dead `dt` gate never moves far enough
+to reach the clamp in the first place. `four_sm.diagnostics` now also ships
+`measure_dt_saturation`/`assert_no_dt_saturation`, the same shape as the
+gate-collapse tools:
+
+```python
+from four_sm.diagnostics import measure_dt_saturation, assert_no_dt_saturation
+
+reports = measure_dt_saturation(model, run)  # same `run` callback convention
+assert_no_dt_saturation(reports)  # raises with a readable report if any module saturated
+```
+
+This one isn't auto-fixed (unlike the gate collapse and feature scale
+issues): widening `dt_min`/`dt_max` is a real option if you see saturation
+in your own training runs, but doing that by default wasn't something this
+audit had evidence to justify -- use the diagnostic and decide for your task.
+
+**Long-range gradients survive 784 steps.** Backpropagating from the last
+timestep's output through a full pMNIST-length (T=784) sequence, gradient
+reaching `t=0` was small but not vanished (~0.09, vs. ~4.7 at the last
+timestep) and roughly flat across most of the sequence rather than decaying
+exponentially with distance -- the log-spaced multi-timescale `logA` init is
+doing its job here; no fix needed.
+
+**Per-parameter gradient scale spans ~2 orders of magnitude** (`logA` at the
+low end, `gin`'s encoder at the high end) at a typical training step. This is
+mentioned only because per-parameter-group learning rates are common practice
+in the S4/Mamba literature for exactly this reason -- but the spread here
+wasn't extreme, and Adam's per-parameter adaptive scaling already absorbs
+most of the practical impact of a raw gradient-magnitude mismatch. Not
+enough evidence to justify shipping a custom optimizer/param-group utility
+for this on its own.
+
 ## Testing
 
 ```bash

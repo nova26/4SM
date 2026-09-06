@@ -3,7 +3,15 @@ import torch
 import torch.nn as nn
 
 from four_sm import SelectiveSSMSpiking, SpikingReadout, StackedSpikingSSM
-from four_sm.diagnostics import GateActivity, assert_no_collapse, measure_gate_activity
+from four_sm.diagnostics import (
+    DtSaturation,
+    GateActivity,
+    assert_no_collapse,
+    assert_no_dt_saturation,
+    measure_dt_saturation,
+    measure_gate_activity,
+)
+from four_sm.functional import softplus_inv
 
 
 class _ConstantSpikeStub(nn.Module):
@@ -177,3 +185,79 @@ def test_strongly_scaled_up_gate_activity_is_still_not_flagged_as_collapsed():
     for a in activities:
         assert 0.01 < a.firing_rate < 0.99, f"{a.name} firing rate {a.firing_rate} is at an extreme"
     assert_no_collapse(activities)  # must not raise
+
+
+def test_measure_dt_saturation_finds_every_module_by_name():
+    model = StackedSpikingSSM(n_layers=2, d_model=8, state_dim=16, gate_hidden=8, feat_dim=8)
+    seq = torch.rand(6, 3, 1)
+
+    def run():
+        model.reset_state(3)
+        model.forward_vectorized(seq)
+
+    names = {r.name for r in measure_dt_saturation(model, run)}
+    assert names == {"layers.0.ssm", "layers.1.ssm"}
+
+
+def test_measure_dt_saturation_returns_empty_for_a_model_without_ssm_layers():
+    model = nn.Linear(4, 4)
+
+    def run():
+        model(torch.randn(2, 4))
+
+    assert measure_dt_saturation(model, run) == []
+
+
+def test_fresh_model_has_no_dt_saturation():
+    """At default init, dt_bias is calibrated to the midpoint of
+    [dt_min, dt_max] and dt_raw's contribution is small, so dt shouldn't be
+    anywhere near either clamp boundary yet."""
+    seq = torch.rand(40, 8, 1)
+    for seed in range(5):
+        torch.manual_seed(seed)
+        core = SelectiveSSMSpiking(
+            in_dim=1, state_dim=32, gate_hidden=16, readout_dim=8, feat_dim=8
+        )
+
+        def run():
+            core.reset_state(8)
+            core.forward_vectorized(seq)
+
+        reports = measure_dt_saturation(core, run)
+        assert_no_dt_saturation(reports)  # must not raise
+
+
+def test_dt_saturation_is_detected_when_forced():
+    """Forcing dt_bias well past dt_max (bypassing training, for a fast and
+    deterministic test) must be caught -- this is the real failure mode
+    found by actually training a model for 500 steps on a toy task and
+    seeing dt drift into its clamp: see the README."""
+    torch.manual_seed(0)
+    core = SelectiveSSMSpiking(in_dim=1, state_dim=16, gate_hidden=8, readout_dim=8, feat_dim=8)
+    with torch.no_grad():
+        core.dt_bias.fill_(float(softplus_inv(torch.tensor(core.dt_max * 3))))
+
+    seq = torch.rand(20, 4, 1)
+
+    def run():
+        core.reset_state(4)
+        core.forward_vectorized(seq)
+
+    reports = measure_dt_saturation(core, run)
+    (report,) = reports
+    assert report.frac_at_max == 1.0
+    assert report.frac_at_min == 0.0
+    assert report.is_saturated
+
+    with pytest.raises(AssertionError, match="dt clamp saturation"):
+        assert_no_dt_saturation(reports)
+
+
+def test_assert_no_dt_saturation_passes_when_nothing_is_flagged():
+    assert_no_dt_saturation(
+        [
+            DtSaturation(
+                "core", frac_at_min=0.0, frac_at_max=0.0, num_observed=100, is_saturated=False
+            )
+        ]
+    )
