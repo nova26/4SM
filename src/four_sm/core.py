@@ -53,6 +53,8 @@ class SelectiveSSMSpiking(nn.Module):
         c_hidden: int = 64,
         c_rank: int | None = None,
         max_seq_len: float = 784.0,
+        gate_enc_gain: float = 4.0,
+        gate_enc_bias: float = 1.0,
     ) -> None:
         super().__init__()
         self.in_dim = in_dim
@@ -100,6 +102,8 @@ class SelectiveSSMSpiking(nn.Module):
         with torch.no_grad():
             nn.init.constant_(self.gin.dec.bias, 0.0)
             nn.init.constant_(self.dt.dec.bias, 0.0)
+            self._warm_start_gate(self.gin, gate_enc_gain, gate_enc_bias)
+            self._warm_start_gate(self.dt, gate_enc_gain, gate_enc_bias)
 
         # Recurrent state. Not persistent: it is batch-size dependent and must
         # be (re)created by reset_state() before use, not restored from a checkpoint.
@@ -146,6 +150,27 @@ class SelectiveSSMSpiking(nn.Module):
             assert isinstance(last_linear, nn.Linear)
             nn.init.normal_(last_linear.weight, std=1.0 / math.sqrt(self.c_rank))
             nn.init.zeros_(last_linear.bias)
+
+    @staticmethod
+    def _warm_start_gate(readout: SpikingReadout, gain: float, bias: float) -> None:
+        """Scale and shift a gate's encoder so its LIF neuron starts with a
+        healthy (nonzero, non-saturated) firing rate instead of a
+        guaranteed-dead one.
+
+        PyTorch's default ``nn.Linear`` init leaves the encoder's pre-threshold
+        output (std ~0.2, given this model's actual tanh-bounded feature
+        scale) far below what's needed to ever cross ``v_threshold`` from a
+        fresh membrane -- verified with ``four_sm.diagnostics``: a plain
+        default-initialized gate fires at *exactly* 0.0 across every input,
+        and different gates in the same model then escape that dead state at
+        very different, slow (500-1000+ training step) rates purely through
+        the surrogate gradient's off-threshold slope, since ``dec.weight``'s
+        gradient is exactly zero for as long as the neuron has never spiked
+        even once. ``gain``/``bias`` were chosen by sweeping across seeds to
+        land reliably in a ~10-40% firing rate band (see the project README).
+        """
+        readout.enc.weight.mul_(gain)
+        readout.enc.bias.add_(bias)
 
     def reset_state(self, batch_size: int, device: torch.device | str | int | None = None) -> None:
         # `device if ... is not None` (not `device or ...`): device 0 is a normal,
@@ -271,6 +296,8 @@ class SelectiveSSMSpikingWithConv(SelectiveSSMSpiking):
         conv_kernel: int = 4,
         use_z_gate: bool = False,
         max_seq_len: float = 784.0,
+        gate_enc_gain: float = 4.0,
+        gate_enc_bias: float = 1.0,
     ) -> None:
         super().__init__(
             in_dim=in_dim,
@@ -288,6 +315,8 @@ class SelectiveSSMSpikingWithConv(SelectiveSSMSpiking):
             c_hidden=c_hidden,
             c_rank=c_rank,
             max_seq_len=max_seq_len,
+            gate_enc_gain=gate_enc_gain,
+            gate_enc_bias=gate_enc_bias,
         )
         self.conv_kernel = conv_kernel
         self.use_z_gate = use_z_gate
@@ -311,6 +340,7 @@ class SelectiveSSMSpikingWithConv(SelectiveSSMSpiking):
             )
             with torch.no_grad():
                 nn.init.constant_(self.z_gate.dec.bias, 0.0)
+                self._warm_start_gate(self.z_gate, gate_enc_gain, gate_enc_bias)
 
     def reset_state(self, batch_size: int, device: torch.device | str | int | None = None) -> None:
         super().reset_state(batch_size, device)

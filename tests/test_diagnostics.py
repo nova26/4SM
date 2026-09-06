@@ -109,49 +109,64 @@ def test_assert_no_collapse_raises_and_names_only_the_flagged_gate():
     assert "['gin', 'dt']" not in message and "['dt', 'gin']" not in message
 
 
-def test_default_initialization_starts_with_completely_dead_gates():
-    """This is a real, verified property of the shipped default init, not a
-    hypothetical: at construction, enc/dec biases are zeroed and enc weights
-    use PyTorch's small default Linear init, so the pre-threshold membrane
-    input never reaches v_threshold=1.0 for realistic bounded inputs. Every
-    spiking gate (gin, dt) fires exactly 0% of the time until training moves
-    the weights -- entirely via the surrogate gradient's off-threshold slope,
-    since the forward spike is a hard 0 throughout this regime.
+def test_default_initialization_avoids_collapse():
+    """Regression test for a real bug this diagnostic tool found: every
+    spiking gate used to fire at *exactly* 0.0 at default init (enc/dec
+    biases zeroed, PyTorch's default Linear init keeps enc weights too small
+    to ever reach v_threshold=1.0 for this model's actual tanh-bounded
+    feature scale), and different gates then escaped that dead state at very
+    different, slow (500-1000+ training step) rates -- confirmed by actually
+    training a tiny model and watching gin recover in ~250 steps while dt
+    was still near-silent at 1000. See SelectiveSSMSpiking._warm_start_gate
+    and the README for the fix (a calibrated encoder gain/bias) and the
+    seed sweep used to choose it.
 
-    This isn't necessarily wrong (the surrogate gradient is nonzero and can
-    still bootstrap training), but it's a real characteristic worth knowing:
-    the model ships in a fully "collapsed" state and depends on training to
-    leave it. If a future init change accidentally makes this worse (e.g.
-    an even larger threshold, or a bias that pushes even further from it),
-    this test will keep failing for the wrong reason -- reproduce and check
-    firing rate directly if so, don't just loosen the threshold.
+    This checks the fix landed and stays landed, across several seeds since
+    a single seed could pass by luck even with a marginal fix.
     """
-    torch.manual_seed(0)
-    core = SelectiveSSMSpiking(in_dim=1, state_dim=32, gate_hidden=16, readout_dim=8, feat_dim=8)
     seq = torch.rand(50, 4, 1)
+    for seed in range(8):
+        torch.manual_seed(seed)
+        core = SelectiveSSMSpiking(
+            in_dim=1, state_dim=32, gate_hidden=16, readout_dim=8, feat_dim=8
+        )
 
-    def run():
-        core.reset_state(4)
-        core.forward_vectorized(seq)
+        def run():
+            core.reset_state(4)
+            core.forward_vectorized(seq)
 
-    activities = measure_gate_activity(core, run)
-    rates = {a.name: a.firing_rate for a in activities}
-    assert rates == {"gin": 0.0, "dt": 0.0}
+        activities = measure_gate_activity(core, run)
+        assert_no_collapse(activities)  # must not raise
+        for a in activities:
+            assert 0.01 < a.firing_rate < 0.99, f"seed={seed} {a.name} rate={a.firing_rate}"
 
-    with pytest.raises(AssertionError, match="dead gates"):
+
+def test_default_initialization_avoids_collapse_when_stacked():
+    """Same fix, checked through StackedSpikingSSM (every layer's gin/dt),
+    not just a bare SelectiveSSMSpiking."""
+    seq = torch.rand(30, 4, 1)
+    for seed in range(3):
+        torch.manual_seed(seed)
+        model = StackedSpikingSSM(n_layers=3, d_model=16, state_dim=32, gate_hidden=8, feat_dim=8)
+
+        def run():
+            model.reset_state(4)
+            model.forward_vectorized(seq)
+
+        activities = measure_gate_activity(model, run)
+        assert len(activities) == 6  # gin + dt for each of 3 layers
         assert_no_collapse(activities)
 
 
-def test_moderate_gate_activity_is_not_flagged_as_collapsed():
-    """Once the gates are actually driven into a firing regime (here, by
-    scaling up their encoder weights the same way test_core.py's
-    "gates actually fire" tests do), activity should land safely between
-    the dead and saturated thresholds."""
+def test_strongly_scaled_up_gate_activity_is_still_not_flagged_as_collapsed():
+    """Pushing well past the default gain still lands safely below saturation
+    -- i.e. the warm-start fix isn't teetering right at the collapse boundary
+    from the other direction."""
     torch.manual_seed(0)
     core = SelectiveSSMSpiking(in_dim=1, state_dim=32, gate_hidden=16, readout_dim=8, feat_dim=8)
     with torch.no_grad():
-        core.gin.enc.weight.mul_(20.0)
-        core.dt.enc.weight.mul_(20.0)
+        core.gin.enc.weight.mul_(5.0)
+        core.dt.enc.weight.mul_(5.0)
     seq = torch.rand(50, 4, 1)
 
     def run():

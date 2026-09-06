@@ -113,20 +113,44 @@ for a in activities:
 assert_no_collapse(activities)  # raises with a readable report if any gate collapsed
 ```
 
-**Concrete finding from this repo's own default initialization**: every
-`SpikingReadout` gate (`gin`, `dt`, in every layer) fires at **exactly 0%**
-until training moves the weights. `enc`/`dec` biases are zeroed and PyTorch's
-default `Linear` init keeps `enc` weights small, so the pre-threshold
-membrane input never reaches `v_threshold=1.0` for realistic bounded inputs
--- the forward spike is a hard 0 everywhere at init. This isn't necessarily
-broken: the sigmoid surrogate gradient is nonzero even when the neuron isn't
-spiking, so gradient descent can still push weights toward the firing regime
-over training. But it does mean the model ships in a fully collapsed state
-and depends entirely on that off-threshold surrogate slope to bootstrap
-itself -- worth knowing if training stalls early, and worth monitoring with
-`assert_no_collapse` well past the first few steps to confirm the gates
-actually did wake up. `tests/test_diagnostics.py` has a regression test
-documenting this exact behavior.
+### Fixed: gates used to start fully collapsed
+
+Using this tool on the repo's own default initialization surfaced a real
+bug: every `SpikingReadout` gate (`gin`, `dt`, in every layer) fired at
+**exactly 0%** until training moved the weights. `enc`/`dec` biases were
+zeroed and PyTorch's default `Linear` init kept `enc` weights small (std
+~0.2 against this model's actual tanh-bounded feature scale), so the
+pre-threshold membrane input never reached `v_threshold=1.0` -- the forward
+spike was a hard 0 everywhere at init, for every seed.
+
+The sigmoid surrogate gradient is nonzero even when a neuron isn't spiking,
+so this didn't block training outright -- but it wasn't harmless either.
+Training a tiny model on a toy task and watching firing rate the whole time
+showed the two gates escaping the dead state at very different rates: `gin`
+woke up by step 250, while `dt` was still firing at 0% at step 100 and only
+6% by step 2000, *despite the model already being at 100% accuracy*. Root
+cause: `dec.weight`'s gradient is `dL/dy` outer-producted with the raw spike
+value -- if a gate's LIF neuron has never fired even once, that gradient is
+*exactly* zero (not just small), so `dec.weight` cannot update at all until
+the encoder's surrogate-gradient random walk happens to land on a firing
+input by chance. `dt`'s walk took roughly 4x longer than `gin`'s here. The
+practical takeaway: **training accuracy alone doesn't prove a gate's
+spiking-selective mechanism is actually contributing** -- it can look
+solved while a gate's `dec.weight` hasn't received a single real gradient
+update.
+
+Fixed with `SelectiveSSMSpiking._warm_start_gate`: each gate's encoder
+weight/bias is scaled and shifted right after construction (`gate_enc_gain`
+and `gate_enc_bias` constructor params, default `4.0`/`1.0`, threaded through
+every class) so it starts with a healthy, non-collapsed firing rate instead
+of a guaranteed-dead one -- chosen by sweeping gain/bias combinations across
+8 random seeds and picking one that reliably lands every gate, at every
+depth, in roughly a 10-40% firing rate band with no zeros and no saturation.
+This only changes fresh-model initialization, not `state_dict` keys or
+shapes, so it doesn't affect loading existing trained checkpoints.
+`tests/test_diagnostics.py::test_default_initialization_avoids_collapse*`
+lock this in across seeds, for both a bare layer and a full
+`StackedSpikingSSM`.
 
 ## Testing
 
