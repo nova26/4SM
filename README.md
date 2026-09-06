@@ -91,6 +91,43 @@ regression test (with the gates forced to spike, since at default init they
 output a constant and would agree by coincidence either way) that fails if
 this regresses.
 
+## Diagnostics: detecting spiking-activity collapse
+
+Because `gin`/`dt`/an optional `z_gate` are spiking (LIF) neurons rather than
+plain MLPs, they can collapse in either direction: dead (firing rate ~0,
+frozen at a constant, no input-selectivity) or saturated (firing rate ~1,
+just as input-independent from the other side). `four_sm.diagnostics`
+measures this directly from real spikes, at any depth in a model:
+
+```python
+from four_sm.diagnostics import measure_gate_activity, assert_no_collapse
+
+def run():
+    model.reset_state(batch_size)
+    model.forward_vectorized(seq)
+
+activities = measure_gate_activity(model, run)
+for a in activities:
+    print(a.name, a.firing_rate)
+
+assert_no_collapse(activities)  # raises with a readable report if any gate collapsed
+```
+
+**Concrete finding from this repo's own default initialization**: every
+`SpikingReadout` gate (`gin`, `dt`, in every layer) fires at **exactly 0%**
+until training moves the weights. `enc`/`dec` biases are zeroed and PyTorch's
+default `Linear` init keeps `enc` weights small, so the pre-threshold
+membrane input never reaches `v_threshold=1.0` for realistic bounded inputs
+-- the forward spike is a hard 0 everywhere at init. This isn't necessarily
+broken: the sigmoid surrogate gradient is nonzero even when the neuron isn't
+spiking, so gradient descent can still push weights toward the firing regime
+over training. But it does mean the model ships in a fully collapsed state
+and depends entirely on that off-threshold surrogate slope to bootstrap
+itself -- worth knowing if training stalls early, and worth monitoring with
+`assert_no_collapse` well past the first few steps to confirm the gates
+actually did wake up. `tests/test_diagnostics.py` has a regression test
+documenting this exact behavior.
+
 ## Testing
 
 ```bash
