@@ -15,7 +15,17 @@ dataset loaders, or experiment scripts) — extracted and cleaned up from the
 pip install -e ".[dev]"
 ```
 
-Requires Python >= 3.10, PyTorch >= 2.3, and [SpikingJelly](https://github.com/fangwei123456/spikingjelly) >= 0.0.0.0.14.
+Requires Python >= 3.10, PyTorch >= 2.3 (BSD-3-Clause), and
+[SpikingJelly](https://github.com/fangwei123456/spikingjelly) >= 0.0.0.0.14.
+
+**Note on SpikingJelly's license**: it ships under the "Open-Intelligence
+Open Source License V1.0," not a standard permissive license (pip/PyPI
+classify it as "Other/Proprietary License") -- it includes a commercial-use
+disclosure clause and a patent-licensing framework tied to a third-party
+standards body. This package (4SM) is MIT and only depends on SpikingJelly
+via pip rather than vendoring its code, but if you build a commercial
+product on top of 4SM you inherit SpikingJelly's terms transitively --
+read them before you do.
 
 ## Model
 
