@@ -16,17 +16,26 @@ initialized* model looks like (its starting weights), not its architecture.
   `SpikingSSMBlock`, `StackedSpikingSSM`) was briefly defaulted to `True`
   instead of `False`. Verified the `gin` change was a real, non-degenerate
   capacity increase (genuine cross-channel spread in the decoded values) --
-  **not** verified to improve task performance. A synthetic ablation was
-  inconclusive (the task turned out to be confounded). A real permuted-MNIST
-  comparison (actual MNIST images, single seed, 600 training steps) showed
-  the *old* architecture reaching 39.5% test accuracy versus 36.2% for the
-  new one, and running ~15% faster per step. Combined with this repo being
-  the reference implementation for the paper it's named after -- so an
-  unproven architecture change is a reproducibility cost, not just a
-  capacity/performance tradeoff -- both changes were reverted before this
-  version's release. See the README's "Tried and reverted" section for the
-  full account; the per-channel code existed and was tested at commit
-  `8af8f47` if you want to revisit it with more rigorous evidence.
+  **not** verified to improve task performance. Tested against three tasks:
+  a synthetic ablation (inconclusive -- the task turned out to be
+  confounded), real permuted MNIST (old architecture: 39.5% test accuracy at
+  step 600 vs. 36.2% for the new one, ~15% faster per step), and Selective
+  Copying -- the actual benchmark the Mamba paper used to demonstrate the
+  value of selectivity, specifically chosen because it should reward extra
+  selectivity mechanisms if anything would (old architecture ahead at every
+  checkpoint: 65% vs. 56% exact-match accuracy at step 600, 99% vs. 94% at
+  step 900, reaching 100% ~300 steps sooner, again faster per step). Two
+  independent real tasks agreeing in the same direction, including the one
+  mechanistically designed to detect a selectivity benefit, is real evidence
+  against the change, not just an absence of evidence for it: `dt`, `B(x)`,
+  and the low-rank `C(x)` already provide working per-channel selectivity,
+  so the extra parameters bought slower convergence without a higher
+  ceiling. Combined with this repo being the reference implementation for
+  the paper it's named after -- so an unproven architecture change is a
+  reproducibility cost, not just a capacity/performance tradeoff -- both
+  changes were reverted before this version's release. See the README's
+  "Tried and reverted" section for the full account; the per-channel code
+  existed and was tested at commit `8af8f47` if you want to revisit it.
 
 ### Fixed
 

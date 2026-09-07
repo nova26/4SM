@@ -110,20 +110,38 @@ didn't support it:
    solved cleanly in both configs, the other never rose above chance in
    either), so it had no discriminating power either way.
 2. **Real permuted MNIST** (actual MNIST images, a fixed pixel permutation,
-   single seed, `StackedSpikingSSM` classifier, 600 training steps):
-   the *old* architecture (scalar `gin`, `z_gate` off) reached 39.5% test
-   accuracy versus 36.2% for the new one, and ran ~15% faster per step. One
-   seed on a small subset of data with neither model converged isn't
-   statistically decisive, but it's real evidence, and it pointed against
-   the change rather than for it.
+   single seed, `StackedSpikingSSM` classifier, 600 training steps): the
+   *old* architecture (scalar `gin`, `z_gate` off) reached 39.5% test
+   accuracy versus 36.2% for the new one, and ran ~15% faster per step.
+3. **Selective Copying** -- the actual benchmark the Mamba paper (Gu & Dao
+   2023) used to demonstrate why a *selective* SSM beats a non-selective
+   one: a sequence of mostly-blank tokens with a few real tokens at random
+   positions, reproduce just the real ones, in order, at the end. Solving it
+   requires distinguishing "this position matters" from "this is noise" by
+   content, not position -- exactly what more selectivity mechanisms should
+   help with, if they help with anything. Both architectures solve it
+   (~99-100% exact-match accuracy by step 1500 -- confirming the *existing*
+   per-channel `dt`/`B(x)` already provide working selectivity), but the old
+   architecture is ahead at every single checkpoint along the way (65% vs.
+   56% at step 600, 99% vs. 94% at step 900, reaching 100% ~300 steps sooner)
+   and again ran noticeably faster per step.
+
+Two independent real tasks, including one specifically designed to reward
+extra selectivity, both point the same direction: `dt`, `B(x)`, and the
+low-rank `C(x)` already give the model working, per-channel-selective
+behavior. Adding more of it (`gin` per-channel, `z_gate`) doesn't unlock a
+capability the model was missing -- it just adds parameters to optimize,
+which cost convergence speed without buying a higher ceiling. Still only one
+seed per task, so not airtight, but no longer "unproven either way" -- two
+for two against the change, in the mechanistically right kind of test to
+find a benefit if one existed.
 
 Combined with the fact that this repo is the reference implementation for
 [the paper](#4sm) -- so an unproven architecture change is also a
 reproducibility cost, not just a capacity/performance tradeoff -- both
 changes were reverted. `gin` is back to `out_dim=1` and `use_z_gate` back to
 `False`. See `CHANGELOG.md` for the full sequence; the per-channel code path
-existed and was tested (commit `8af8f47`) if you want to pick this back up
-with more rigorous, task-specific evidence than a single seed provides.
+existed and was tested (commit `8af8f47`) if you want to revisit it.
 
 ### Known rough edges
 
