@@ -53,16 +53,17 @@ y_t = C(x_t) @ s_t
 
 - The diagonal state matrix is parameterized as `A = -exp(logA)`, keeping
   its eigenvalues strictly negative (stable) throughout training.
-- `dt`, `B(x)`, and the low-rank `C(x)` are all *selective*: functions of the
-  current input, computed through spiking (LIF) gate networks
-  (`SpikingReadout`) rather than plain linear/MLP gates.
+- `dt`, the input gate, `B(x)`, and the low-rank `C(x)` are all *selective*:
+  per-state-dimension functions of the current input, computed through
+  spiking (LIF) gate networks (`SpikingReadout`) rather than plain linear/MLP
+  gates.
 
 Classes:
 
 | Class | Description |
 |---|---|
 | `SelectiveSSMSpiking` | Single selective SSM layer. Supports both a `step()` (single-timestep, recurrent) and `forward_vectorized()` (whole-sequence, parallel) API. |
-| `SelectiveSSMSpikingWithConv` | Adds a causal depthwise conv ahead of the gates (so gating sees a local window) and an optional Mamba-style output gate. `forward_vectorized()` only. |
+| `SelectiveSSMSpikingWithConv` | Adds a causal depthwise conv ahead of the gates (so gating sees a local window) and a Mamba-style output gate (`use_z_gate`, on by default). `forward_vectorized()` only. |
 | `SpikingSSMBlock` | Pre-norm residual wrapper around `SelectiveSSMSpikingWithConv`. |
 | `StackedSpikingSSM` | `n_layers` stacked `SpikingSSMBlock`s with a scalar input projection — the multi-layer core. |
 
@@ -87,6 +88,35 @@ state time constants (log-spaced from 1 to `max_seq_len` steps). Pass your
 actual sequence length for other tasks -- e.g.
 `StackedSpikingSSM(..., max_seq_len=16000)` for a 1-second audio stream at
 16kHz -- rather than leaving it at the pMNIST default.
+
+### Made more selective: per-channel input gate, output gate on by default
+
+Two of the model's three selective mechanisms (`dt`, `B(x)` via `b_in`) were
+already per-state-dimension -- each of the `N` state channels gets its own
+input-dependent value. The input gate `gin` wasn't: it was a single scalar
+(`SpikingReadout(..., out_dim=1)`) shared across every channel, the least
+selective piece of the model by construction. It's now
+`SpikingReadout(..., out_dim=N)`, matching `dt`/`b_in`'s granularity, so each
+state dimension can independently decide whether to let input in. Verified
+this isn't just a shape change: for a real input sequence, the decoded
+per-channel values show genuine cross-channel spread (std ~0.05 across
+channels at default init, versus zero by construction before, since a
+scalar literally cannot vary across channels) --
+`tests/test_core.py::test_gin_is_per_channel_not_a_global_scalar` checks
+this. This does change `gin`'s parameter shapes (`gin.dec.weight`:
+`[1, gate_hidden]` -> `[N, gate_hidden]`), so it isn't checkpoint-compatible
+with models trained under the previous shape.
+
+`use_z_gate` (the Mamba-style output gate in `SelectiveSSMSpikingWithConv`,
+`SpikingSSMBlock`, and `StackedSpikingSSM`) was already implemented and
+tested but defaulted to `False`; it now defaults to `True`, so the standard
+pipeline includes output-side selectivity by default instead of requiring
+users to know to turn it on. It goes through the same `_warm_start_gate`
+calibration as `gin`/`dt`, so it starts in the same healthy, non-collapsed
+firing regime (verified across seeds by
+`tests/test_diagnostics.py::test_default_initialization_avoids_collapse_when_stacked`,
+which now checks 9 gates per 3-layer stack -- gin, dt, and z_gate per layer
+-- instead of 6).
 
 ### Known rough edges
 
