@@ -28,7 +28,6 @@ class _ConstantSpikeStub(nn.Module):
 
 
 def test_measure_gate_activity_finds_every_gate_by_name():
-    # use_z_gate defaults to True, so each layer has gin, dt, and z_gate.
     model = StackedSpikingSSM(n_layers=2, d_model=8, state_dim=16, gate_hidden=8, feat_dim=8)
     seq = torch.rand(6, 3, 1)
 
@@ -37,14 +36,7 @@ def test_measure_gate_activity_finds_every_gate_by_name():
         model.forward_vectorized(seq)
 
     names = {a.name for a in measure_gate_activity(model, run)}
-    assert names == {
-        "layers.0.ssm.gin",
-        "layers.0.ssm.dt",
-        "layers.0.ssm.z_gate",
-        "layers.1.ssm.gin",
-        "layers.1.ssm.dt",
-        "layers.1.ssm.z_gate",
-    }
+    assert names == {"layers.0.ssm.gin", "layers.0.ssm.dt", "layers.1.ssm.gin", "layers.1.ssm.dt"}
 
 
 def test_measure_gate_activity_returns_empty_for_a_model_without_gates():
@@ -158,9 +150,8 @@ def test_default_initialization_avoids_collapse():
 
 
 def test_default_initialization_avoids_collapse_when_stacked():
-    """Same fix, checked through StackedSpikingSSM (every layer's gin/dt/
-    z_gate -- use_z_gate defaults to True), not just a bare
-    SelectiveSSMSpiking."""
+    """Same fix, checked through StackedSpikingSSM (every layer's gin/dt),
+    not just a bare SelectiveSSMSpiking."""
     seq = torch.rand(30, 4, 1)
     for seed in range(3):
         torch.manual_seed(seed)
@@ -171,7 +162,7 @@ def test_default_initialization_avoids_collapse_when_stacked():
             model.forward_vectorized(seq)
 
         activities = measure_gate_activity(model, run)
-        assert len(activities) == 9  # gin + dt + z_gate for each of 3 layers
+        assert len(activities) == 6  # gin + dt for each of 3 layers
         assert_no_collapse(activities)
 
 

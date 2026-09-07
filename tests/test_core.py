@@ -314,25 +314,12 @@ def test_step_from_precomputed_is_compilable_and_matches_eager(core):
     torch.testing.assert_close(out_eager, out_compiled, atol=1e-3, rtol=1e-3)
 
 
-def test_gin_is_per_channel_not_a_global_scalar(core):
-    """gin used to be a single scalar shared across all N state dimensions
-    (SpikingReadout(..., out_dim=1)), the least selective piece of the model
-    relative to dt and b_sel, which were already per-channel. It's now
-    SpikingReadout(..., out_dim=N): verify it actually varies across
-    channels for a real input, not just that its shape changed."""
-    B = 16
-    seq = torch.rand(20, B, 1)
-    core.reset_state(B)
-
-    gin_values = []
-    with torch.no_grad():
-        for t in range(seq.shape[0]):
-            xmix = torch.tanh(core.x_proj(core.feat(seq[t])))
-            gin_t, _ = core._compute_dynamic_gates(xmix)
-            gin_values.append(gin_t)
-
-    gin_seq = torch.stack(gin_values)  # [T, B, N]
-    assert gin_seq.shape[-1] == core.N
-
-    cross_channel_std = gin_seq.std(dim=-1)  # spread across channels, per (t, b)
-    assert cross_channel_std.mean() > 1e-3, "gin channels are degenerate (all identical)"
+def test_gin_is_a_global_scalar(core):
+    """gin was briefly made per-channel (SpikingReadout(..., out_dim=N)),
+    matching dt/b_sel's granularity, on the theory that it would add useful
+    selectivity. A real pMNIST comparison (same seed, real data, per-channel
+    vs. scalar gin) showed no accuracy benefit and ~15% slower steps, so it
+    was reverted -- see CHANGELOG.md. This locks in the reverted (scalar)
+    shape so it doesn't silently drift back without going through the same
+    kind of real-task evidence next time."""
+    assert core.gin.dec.out_features == 1

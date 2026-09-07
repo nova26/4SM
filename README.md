@@ -53,17 +53,16 @@ y_t = C(x_t) @ s_t
 
 - The diagonal state matrix is parameterized as `A = -exp(logA)`, keeping
   its eigenvalues strictly negative (stable) throughout training.
-- `dt`, the input gate, `B(x)`, and the low-rank `C(x)` are all *selective*:
-  per-state-dimension functions of the current input, computed through
-  spiking (LIF) gate networks (`SpikingReadout`) rather than plain linear/MLP
-  gates.
+- `dt`, `B(x)`, and the low-rank `C(x)` are all *selective*: functions of the
+  current input, computed through spiking (LIF) gate networks
+  (`SpikingReadout`) rather than plain linear/MLP gates.
 
 Classes:
 
 | Class | Description |
 |---|---|
 | `SelectiveSSMSpiking` | Single selective SSM layer. Supports both a `step()` (single-timestep, recurrent) and `forward_vectorized()` (whole-sequence, parallel) API. |
-| `SelectiveSSMSpikingWithConv` | Adds a causal depthwise conv ahead of the gates (so gating sees a local window) and a Mamba-style output gate (`use_z_gate`, on by default). `forward_vectorized()` only. |
+| `SelectiveSSMSpikingWithConv` | Adds a causal depthwise conv ahead of the gates (so gating sees a local window) and an optional Mamba-style output gate. `forward_vectorized()` only. |
 | `SpikingSSMBlock` | Pre-norm residual wrapper around `SelectiveSSMSpikingWithConv`. |
 | `StackedSpikingSSM` | `n_layers` stacked `SpikingSSMBlock`s with a scalar input projection — the multi-layer core. |
 
@@ -89,52 +88,42 @@ actual sequence length for other tasks -- e.g.
 `StackedSpikingSSM(..., max_seq_len=16000)` for a 1-second audio stream at
 16kHz -- rather than leaving it at the pMNIST default.
 
-### Per-channel input gate, output gate on by default -- capacity, not proven benefit
+### Tried and reverted: per-channel input gate, output gate on by default
 
-Two of the model's three selective mechanisms (`dt`, `B(x)` via `b_in`) were
-already per-state-dimension -- each of the `N` state channels gets its own
-input-dependent value. The input gate `gin` wasn't: it was a single scalar
+Two of the model's three selective mechanisms (`dt`, `B(x)` via `b_in`) are
+per-state-dimension -- each of the `N` state channels gets its own
+input-dependent value. The input gate `gin` isn't: it's a single scalar
 (`SpikingReadout(..., out_dim=1)`) shared across every channel, the least
-selective piece of the model by construction. It's now
-`SpikingReadout(..., out_dim=N)`, matching `dt`/`b_in`'s granularity, so each
-state dimension *can* independently decide whether to let input in.
+selective piece of the model by construction.
 
-Be precise about what's actually verified here versus what's just plausible.
-Verified: this is a real capacity increase, not merely a shape change -- for
-a real input sequence, the decoded per-channel values show genuine
-cross-channel spread (std ~0.05 across channels at default init, versus
-exactly zero by construction before, since a scalar literally cannot vary
-across channels; `tests/test_core.py::test_gin_is_per_channel_not_a_global_scalar`
-checks this). **Not verified**: that this capacity translates into better
-task performance. A controlled ablation (per-channel vs. scalar `gin`, same
-seeds, on a task built specifically to need independent per-channel gating --
-two independent signals injected at well-separated timesteps, predicted at
-the end) showed no measurable difference between the two architectures across
-3 seeds. That ablation turned out to be confounded, though, not a clean
-negative result: the signal injected into a fresh, zero state solved cleanly
-in every run and every config, while the signal injected into a state that
-already had 30 steps of accumulated noise in it never rose above chance in
-*either* config -- an asymmetry in the recurrence itself, unrelated to `gin`,
-that left no discriminating signal for the ablation to actually measure. So
-the honest state of the evidence is: architecturally principled (matches how
-`dt`/`b_in` already work, and how per-channel selectivity works in Mamba),
-doesn't hurt on what limited testing exists, benefit unconfirmed. Treat it as
-a plausible improvement to validate on your actual task, not a proven one.
+This was briefly changed to `SpikingReadout(..., out_dim=N)` (matching
+`dt`/`b_in`'s granularity) and `use_z_gate` was briefly defaulted to `True`,
+on the theory that more per-channel capacity plus output-side gating would
+help. Verified real capacity increase (the decoded per-channel `gin` values
+showed genuine, non-degenerate cross-channel spread for real input), but
+capacity isn't the same as benefit, and two actual tests of that benefit
+didn't support it:
 
-This does change `gin`'s parameter shapes (`gin.dec.weight`:
-`[1, gate_hidden]` -> `[N, gate_hidden]`), so it isn't checkpoint-compatible
-with models trained under the previous shape.
+1. A synthetic ablation (per-channel vs. scalar `gin`, same seeds, a task
+   built to need independent per-channel gating) showed no measurable
+   difference -- but the task turned out to be confounded (one sub-signal
+   solved cleanly in both configs, the other never rose above chance in
+   either), so it had no discriminating power either way.
+2. **Real permuted MNIST** (actual MNIST images, a fixed pixel permutation,
+   single seed, `StackedSpikingSSM` classifier, 600 training steps):
+   the *old* architecture (scalar `gin`, `z_gate` off) reached 39.5% test
+   accuracy versus 36.2% for the new one, and ran ~15% faster per step. One
+   seed on a small subset of data with neither model converged isn't
+   statistically decisive, but it's real evidence, and it pointed against
+   the change rather than for it.
 
-`use_z_gate` (the Mamba-style output gate in `SelectiveSSMSpikingWithConv`,
-`SpikingSSMBlock`, and `StackedSpikingSSM`) was already implemented and
-tested but defaulted to `False`; it now defaults to `True`, so the standard
-pipeline includes output-side selectivity by default instead of requiring
-users to know to turn it on. It goes through the same `_warm_start_gate`
-calibration as `gin`/`dt`, so it starts in the same healthy, non-collapsed
-firing regime (verified across seeds by
-`tests/test_diagnostics.py::test_default_initialization_avoids_collapse_when_stacked`,
-which now checks 9 gates per 3-layer stack -- gin, dt, and z_gate per layer
--- instead of 6).
+Combined with the fact that this repo is the reference implementation for
+[the paper](#4sm) -- so an unproven architecture change is also a
+reproducibility cost, not just a capacity/performance tradeoff -- both
+changes were reverted. `gin` is back to `out_dim=1` and `use_z_gate` back to
+`False`. See `CHANGELOG.md` for the full sequence; the per-channel code path
+existed and was tested (commit `8af8f47`) if you want to pick this back up
+with more rigorous, task-specific evidence than a single seed provides.
 
 ### Known rough edges
 

@@ -2,27 +2,31 @@
 
 ## 0.2.0
 
-Extracted from `selectivespiking` at `ffd935f`, then substantially debugged
-and changed. **Not checkpoint-compatible with `0.1.0`** or with the
-`selectivespiking` research codebase this was extracted from -- two
-architecture changes below alter parameter shapes/counts.
+Extracted from `selectivespiking` at `ffd935f`, then substantially debugged.
+Parameter names and shapes are unchanged from `0.1.0` -- a checkpoint trained
+under `0.1.0` loads fine here. The fixes below change what a *freshly
+initialized* model looks like (its starting weights), not its architecture.
 
-### Breaking
+### Tried and reverted
 
-- `gin` (the input gate) is now per-state-dimension
-  (`SpikingReadout(..., out_dim=N)`) instead of a single scalar shared across
-  every channel (`out_dim=1`). Matches the granularity `dt` and `B(x)`
-  already had. Verified to be a real, non-degenerate capacity increase (real
-  cross-channel spread in the decoded values, not just a shape change) --
-  **not** verified to improve task performance; a controlled ablation
-  against the old scalar behavior showed no measurable difference, though
-  that ablation was itself confounded (see README). Changes `gin.dec.weight`
-  from `[1, gate_hidden]` to `[N, gate_hidden]`.
-- `use_z_gate` (the Mamba-style output gate in `SelectiveSSMSpikingWithConv`,
-  `SpikingSSMBlock`, `StackedSpikingSSM`) now defaults to `True`, was
-  `False`. Already-implemented, already-tested mechanism; just wasn't on by
-  default before. Adds `z_gate.*` parameters to any model that doesn't pass
-  `use_z_gate=False` explicitly.
+- `gin` (the input gate) was briefly made per-state-dimension
+  (`SpikingReadout(..., out_dim=N)` instead of a single scalar shared across
+  every channel), matching the granularity `dt`/`B(x)` already had, and
+  `use_z_gate` (the Mamba-style output gate in `SelectiveSSMSpikingWithConv`,
+  `SpikingSSMBlock`, `StackedSpikingSSM`) was briefly defaulted to `True`
+  instead of `False`. Verified the `gin` change was a real, non-degenerate
+  capacity increase (genuine cross-channel spread in the decoded values) --
+  **not** verified to improve task performance. A synthetic ablation was
+  inconclusive (the task turned out to be confounded). A real permuted-MNIST
+  comparison (actual MNIST images, single seed, 600 training steps) showed
+  the *old* architecture reaching 39.5% test accuracy versus 36.2% for the
+  new one, and running ~15% faster per step. Combined with this repo being
+  the reference implementation for the paper it's named after -- so an
+  unproven architecture change is a reproducibility cost, not just a
+  capacity/performance tradeoff -- both changes were reverted before this
+  version's release. See the README's "Tried and reverted" section for the
+  full account; the per-channel code existed and was tested at commit
+  `8af8f47` if you want to revisit it with more rigorous evidence.
 
 ### Fixed
 

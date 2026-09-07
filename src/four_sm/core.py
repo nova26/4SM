@@ -92,7 +92,7 @@ class SelectiveSSMSpiking(nn.Module):
         self.gin = SpikingReadout(
             feat_dim,
             gate_hidden,
-            self.N,
+            1,
             tau=lif_tau,
             v_threshold=lif_v_threshold,
             v_reset=lif_v_reset,
@@ -332,7 +332,7 @@ class SelectiveSSMSpikingWithConv(SelectiveSSMSpiking):
         c_hidden: int = 64,
         c_rank: int | None = None,
         conv_kernel: int = 4,
-        use_z_gate: bool = True,
+        use_z_gate: bool = False,
         max_seq_len: float = 784.0,
         gate_enc_gain: float = 4.0,
         gate_enc_bias: float = 1.0,
