@@ -89,7 +89,7 @@ actual sequence length for other tasks -- e.g.
 `StackedSpikingSSM(..., max_seq_len=16000)` for a 1-second audio stream at
 16kHz -- rather than leaving it at the pMNIST default.
 
-### Made more selective: per-channel input gate, output gate on by default
+### Per-channel input gate, output gate on by default -- capacity, not proven benefit
 
 Two of the model's three selective mechanisms (`dt`, `B(x)` via `b_in`) were
 already per-state-dimension -- each of the `N` state channels gets its own
@@ -97,13 +97,31 @@ input-dependent value. The input gate `gin` wasn't: it was a single scalar
 (`SpikingReadout(..., out_dim=1)`) shared across every channel, the least
 selective piece of the model by construction. It's now
 `SpikingReadout(..., out_dim=N)`, matching `dt`/`b_in`'s granularity, so each
-state dimension can independently decide whether to let input in. Verified
-this isn't just a shape change: for a real input sequence, the decoded
-per-channel values show genuine cross-channel spread (std ~0.05 across
-channels at default init, versus zero by construction before, since a
-scalar literally cannot vary across channels) --
-`tests/test_core.py::test_gin_is_per_channel_not_a_global_scalar` checks
-this. This does change `gin`'s parameter shapes (`gin.dec.weight`:
+state dimension *can* independently decide whether to let input in.
+
+Be precise about what's actually verified here versus what's just plausible.
+Verified: this is a real capacity increase, not merely a shape change -- for
+a real input sequence, the decoded per-channel values show genuine
+cross-channel spread (std ~0.05 across channels at default init, versus
+exactly zero by construction before, since a scalar literally cannot vary
+across channels; `tests/test_core.py::test_gin_is_per_channel_not_a_global_scalar`
+checks this). **Not verified**: that this capacity translates into better
+task performance. A controlled ablation (per-channel vs. scalar `gin`, same
+seeds, on a task built specifically to need independent per-channel gating --
+two independent signals injected at well-separated timesteps, predicted at
+the end) showed no measurable difference between the two architectures across
+3 seeds. That ablation turned out to be confounded, though, not a clean
+negative result: the signal injected into a fresh, zero state solved cleanly
+in every run and every config, while the signal injected into a state that
+already had 30 steps of accumulated noise in it never rose above chance in
+*either* config -- an asymmetry in the recurrence itself, unrelated to `gin`,
+that left no discriminating signal for the ablation to actually measure. So
+the honest state of the evidence is: architecturally principled (matches how
+`dt`/`b_in` already work, and how per-channel selectivity works in Mamba),
+doesn't hurt on what limited testing exists, benefit unconfirmed. Treat it as
+a plausible improvement to validate on your actual task, not a proven one.
+
+This does change `gin`'s parameter shapes (`gin.dec.weight`:
 `[1, gate_hidden]` -> `[N, gate_hidden]`), so it isn't checkpoint-compatible
 with models trained under the previous shape.
 
