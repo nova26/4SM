@@ -10,7 +10,7 @@ from .blocks import SpikingSSMBlock, StackedSpikingSSM
 from .core import SelectiveSSMSpiking, SelectiveSSMSpikingWithConv
 from .readout import SpikingReadout
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "SelectiveSSMSpiking",

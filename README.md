@@ -353,6 +353,12 @@ Tests cover output shapes, gradient flow through every parameter, numerical
 stability of the state matrix, the stateful `SpikingReadout` contract, and
 the `step()`/`forward_vectorized()` equivalence documented above.
 
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for the version history, including which
+changes are breaking (parameter shapes, checkpoint compatibility) versus
+purely additive.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
