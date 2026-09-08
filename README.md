@@ -134,20 +134,46 @@ benefit if one existed.
 
 #### Which change was responsible, and why
 
-Running the two changes separately on Selective Copying isolates it cleanly
-(same task, same seed, exact-match accuracy):
+Running the two changes separately on Selective Copying isolates it (single
+seed, exact-match accuracy):
 
 | step | baseline | `gin` per-channel only | `z_gate` only | both |
 |---|---|---|---|---|
 | 300 | 0.272 | 0.224 | 0.128 | 0.228 |
-| 600 | 0.654 | **0.712** | 0.444 | 0.558 |
+| 600 | 0.654 | 0.712 | 0.444 | 0.558 |
 | 900 | 0.992 | 0.976 | 0.890 | 0.944 |
 | 1500 | 1.000 | 1.000 | 0.996 | 0.992 |
 | runtime | 232s | 222s | 278s | 282s |
 
-**Per-channel `gin` is neutral** -- level with baseline throughout (ahead at
-step 600), same runtime. It neither helps nor hurts. **`z_gate` accounts for
-essentially the entire regression**, and for all of the ~20% runtime cost.
+`z_gate` accounts for essentially the entire regression and all of the ~20%
+runtime cost. But **do not read the `gin` column as a finding** -- a follow-up
+with 4 seeds per arm (`z_gate` off in both, larger 2000-sample eval) shows the
+seed-to-seed spread completely swamps it:
+
+| step | scalar `gin` | per-channel `gin` | diff |
+|---|---|---|---|
+| 300 | 0.184 +/- 0.064 | 0.184 +/- 0.053 | +0.001 |
+| 600 | 0.506 +/- 0.146 | 0.488 +/- 0.104 | -0.018 |
+| 900 | 0.887 +/- 0.106 | 0.847 +/- 0.103 | -0.040 |
+| 1200 | 0.979 +/- 0.021 | 0.971 +/- 0.020 | -0.009 |
+| 1500 | 0.991 +/- 0.005 | 0.991 +/- 0.006 | -0.000 |
+| runtime | 229s +/- 3 | 229s +/- 1 | ~0 |
+
+At step 600 the standard deviation is +/-0.15 while the two arms differ by
+0.018; scalar alone ranges from 0.361 to 0.651 across seeds. So the
+single-seed table's apparent "per-channel ahead at step 600" (0.712 vs 0.654)
+was noise, as was its apparent runtime advantage. The honest statement is
+**no detectable accuracy or runtime difference from per-channel `gin`** --
+though with n=4 and this much variance, only effects larger than roughly
++/-0.15 accuracy at mid-training would have been detectable, so this bounds
+the effect rather than proving it zero.
+
+(A methodological trap worth recording: `make_batch` draws from the global
+RNG and `evaluate()` consumes draws from it too, so changing the eval size
+shifts the *training* data stream from the first checkpoint onward. "Same
+seed" across two differently-configured scripts is not the same run -- seed 0
+gives 0.712 in the single-seed script and 0.640 in the multi-seed one for
+this reason. Only within-script comparisons are meaningful.)
 
 Three attempts to pin down *why* `z_gate` costs convergence, two of which
 falsified plausible-sounding explanations:

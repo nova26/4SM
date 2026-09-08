@@ -29,10 +29,16 @@ initialized* model looks like (its starting weights), not its architecture.
   mechanistically designed to detect a selectivity benefit, is real evidence
   against the change, not just an absence of evidence for it.
 
-  Running the two changes separately isolates the cause: **per-channel `gin`
-  is neutral** (level with baseline throughout, ahead at step 600, same
-  runtime), while **`z_gate` accounts for the entire regression** and all of
-  the runtime cost. Three follow-ups narrowed down why, ruling out two
+  Running the two changes separately isolates the cause: **`z_gate` accounts
+  for the entire regression** and all of the runtime cost, while
+  **per-channel `gin` shows no detectable effect**. The `gin` arm was then
+  re-run with 4 seeds per condition, because the single-seed read was not
+  trustworthy: seed-to-seed spread (+/-0.15 accuracy at step 600) completely
+  swamps the between-arm difference (0.018), and the single-seed run's
+  apparent "per-channel ahead at step 600" was noise. Accuracy and runtime
+  are indistinguishable across 4 seeds; the experiment bounds the effect at
+  roughly +/-0.15 rather than proving it zero. Three follow-ups narrowed down
+  why `z_gate` costs, ruling out two
   plausible explanations: it is *not* the ~0.5 attenuation the gate applies
   at init (initializing it open, `z ~ 0.98`, recovered only a sliver), and
   *not* surrogate-gradient noise from adding another spiking module
