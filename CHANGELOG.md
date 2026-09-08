@@ -27,10 +27,24 @@ initialized* model looks like (its starting weights), not its architecture.
   step 900, reaching 100% ~300 steps sooner, again faster per step). Two
   independent real tasks agreeing in the same direction, including the one
   mechanistically designed to detect a selectivity benefit, is real evidence
-  against the change, not just an absence of evidence for it: `dt`, `B(x)`,
-  and the low-rank `C(x)` already provide working per-channel selectivity,
-  so the extra parameters bought slower convergence without a higher
-  ceiling. Combined with this repo being the reference implementation for
+  against the change, not just an absence of evidence for it.
+
+  Running the two changes separately isolates the cause: **per-channel `gin`
+  is neutral** (level with baseline throughout, ahead at step 600, same
+  runtime), while **`z_gate` accounts for the entire regression** and all of
+  the runtime cost. Three follow-ups narrowed down why, ruling out two
+  plausible explanations: it is *not* the ~0.5 attenuation the gate applies
+  at init (initializing it open, `z ~ 0.98`, recovered only a sliver), and
+  *not* surrogate-gradient noise from adding another spiking module
+  (replacing it with a smooth non-spiking gate of identical shape landed in
+  the same band). What survives is the multiplicative `y_t * z_t` structure
+  itself -- every variant, spiking or smooth, open or closed, clusters
+  around the same degraded convergence -- compounded by the fact that the
+  model already has an input-dependent multiplicative output gate in `C(x)`
+  (`c_low_rank_t` modulates the state readout), so `z_gate` stacks a second
+  one on the same path. See the README for the full tables.
+
+  Combined with this repo being the reference implementation for
   the paper it's named after -- so an unproven architecture change is a
   reproducibility cost, not just a capacity/performance tradeoff -- both
   changes were reverted before this version's release. See the README's

@@ -127,14 +127,60 @@ didn't support it:
    and again ran noticeably faster per step.
 
 Two independent real tasks, including one specifically designed to reward
-extra selectivity, both point the same direction: `dt`, `B(x)`, and the
-low-rank `C(x)` already give the model working, per-channel-selective
-behavior. Adding more of it (`gin` per-channel, `z_gate`) doesn't unlock a
-capability the model was missing -- it just adds parameters to optimize,
-which cost convergence speed without buying a higher ceiling. Still only one
-seed per task, so not airtight, but no longer "unproven either way" -- two
-for two against the change, in the mechanistically right kind of test to
-find a benefit if one existed.
+extra selectivity, both point the same direction. Still only one seed per
+task, so not airtight, but no longer "unproven either way" -- two for two
+against the change, in the mechanistically right kind of test to find a
+benefit if one existed.
+
+#### Which change was responsible, and why
+
+Running the two changes separately on Selective Copying isolates it cleanly
+(same task, same seed, exact-match accuracy):
+
+| step | baseline | `gin` per-channel only | `z_gate` only | both |
+|---|---|---|---|---|
+| 300 | 0.272 | 0.224 | 0.128 | 0.228 |
+| 600 | 0.654 | **0.712** | 0.444 | 0.558 |
+| 900 | 0.992 | 0.976 | 0.890 | 0.944 |
+| 1500 | 1.000 | 1.000 | 0.996 | 0.992 |
+| runtime | 232s | 222s | 278s | 282s |
+
+**Per-channel `gin` is neutral** -- level with baseline throughout (ahead at
+step 600), same runtime. It neither helps nor hurts. **`z_gate` accounts for
+essentially the entire regression**, and for all of the ~20% runtime cost.
+
+Three attempts to pin down *why* `z_gate` costs convergence, two of which
+falsified plausible-sounding explanations:
+
+- **Attenuation?** No. `z` starts at ~0.5 (its readout is zero-initialized,
+  and `sigmoid(0) = 0.5`) and only reaches ~0.61 by step 900, measured by
+  hooking the real forward pass -- so the SSM branch of every residual block
+  really is damped ~40-50% throughout. But initializing the gate *open*
+  (`z_gate.dec.bias = +4`, giving `z ≈ 0.98`) recovered only a sliver of the
+  gap (0.468 vs 0.444 at step 600, against baseline's 0.654). The damping is
+  a correlate, not the cause.
+- **Surrogate-gradient noise from adding another spiking module?** No.
+  Replacing `z_gate` with a smooth, non-spiking gate of identical shape and
+  init lands in the same band (0.454 at step 600). The spiking machinery
+  isn't what costs.
+- **The multiplicative structure itself?** This is what survives. Every
+  variant -- spiking or smooth, initialized closed or open -- clusters around
+  ~0.45 at step 600 versus baseline's 0.654. The one thing they share is
+  making the output a *product* of two learned quantities (`y_t * z_t`),
+  where the gradient into each factor is scaled by the other, so the readout
+  path and the gate have to co-adapt instead of being learned independently.
+
+Worth noting the model *already has* an input-dependent multiplicative output
+gate: `C(x)`. The readout is
+`(s_t @ c_proj_left * c_low_rank_t) @ c_proj_right`, where `c_low_rank_t` is
+exactly an input-dependent multiplicative modulation of the state readout.
+`z_gate` stacks a second one on the same signal path. That redundancy is the
+most concrete reading of why it costs without buying anything here.
+
+(The conditioning argument in the last bullet is the surviving explanation by
+elimination plus the `C(x)` redundancy observation -- the alternatives were
+tested and ruled out, but the optimization-geometry claim itself wasn't
+measured directly.)
 
 Combined with the fact that this repo is the reference implementation for
 [the paper](#4sm) -- so an unproven architecture change is also a
