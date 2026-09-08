@@ -50,6 +50,19 @@ initialized* model looks like (its starting weights), not its architecture.
   (`c_low_rank_t` modulates the state readout), so `z_gate` stacks a second
   one on the same path. See the README for the full tables.
 
+  Scope limit worth stating plainly: this is **not** a finding that `z_gate`
+  is a bad idea. Upstream it is the standard configuration -- 48 of 67
+  `selectivespiking` job scripts pass `--z-gate`, including both current
+  pMNIST jobs and the run behind
+  `final_model_stacked_zgate_best95.58_ep168.pt`. Those runs use
+  `d_model=640`, `state_dim=1280`, `n_layers=6`, 1200 epochs; the
+  measurements here used `d_model=64`, `state_dim=128`, `n_layers=2`, ~1500
+  steps. So what was shown is that `z_gate` slows *early* convergence at
+  roughly a tenth the width and a small fraction of the training horizon --
+  not that it hurts final quality where it's actually used. Reverting the
+  default to `False` restores the original constructor signature; it is not
+  a recommendation to train without it.
+
   Combined with this repo being the reference implementation for
   the paper it's named after -- so an unproven architecture change is a
   reproducibility cost, not just a capacity/performance tradeoff -- both

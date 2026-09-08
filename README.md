@@ -201,12 +201,42 @@ gate: `C(x)`. The readout is
 `(s_t @ c_proj_left * c_low_rank_t) @ c_proj_right`, where `c_low_rank_t` is
 exactly an input-dependent multiplicative modulation of the state readout.
 `z_gate` stacks a second one on the same signal path. That redundancy is the
-most concrete reading of why it costs without buying anything here.
+most concrete reading of why it costs in the regime measured here.
 
 (The conditioning argument in the last bullet is the surviving explanation by
 elimination plus the `C(x)` redundancy observation -- the alternatives were
 tested and ruled out, but the optimization-geometry claim itself wasn't
 measured directly.)
+
+#### Important scope limit: this does *not* say `z_gate` is a bad idea
+
+`z_gate` is not vestigial in the upstream research. It was added 2025-12-24
+as "Mamba-style output gating," and it became the standard configuration:
+**48 of 67** job scripts in `selectivespiking` pass `--z-gate`, including both
+current pMNIST jobs, the pMNIST baseline run ("Stacked + Z-gate"), and
+checkpoints named `final_model_stacked_zgate_best95.58_ep168.pt`. The
+constructor's `use_z_gate=False` is only a library default; the training
+scripts always pass it explicitly.
+
+That matters because the measurements above were taken far outside the regime
+where it's actually used:
+
+| | measured here | upstream pMNIST jobs |
+|---|---|---|
+| `d_model` | 64 | 640 |
+| `state_dim` | 128 | 1280 |
+| `n_layers` | 2 | 6 |
+| training | ~1500 steps (~1.6 epochs) | 1200 epochs |
+
+So what's established is narrow: **at ~1/10th the width and a small fraction
+of the training horizon, `z_gate` slows early convergence.** It is *not*
+established that it hurts final performance at the scale it's actually used --
+and on Selective Copying the gap had largely closed by step 1500 (0.996 vs
+1.000), which is what an early-convergence penalty rather than a
+final-quality penalty looks like. Gating mechanisms plausibly need both the
+capacity and the training budget to pay off. Don't read this section as a
+recommendation to disable `z_gate` in a real run; read it as "it costs early
+convergence at small scale, and its value at full scale was not tested here."
 
 Combined with the fact that this repo is the reference implementation for
 [the paper](#4sm) -- so an unproven architecture change is also a
