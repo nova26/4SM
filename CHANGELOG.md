@@ -37,31 +37,39 @@ initialized* model looks like (its starting weights), not its architecture.
   swamps the between-arm difference (0.018), and the single-seed run's
   apparent "per-channel ahead at step 600" was noise. Accuracy and runtime
   are indistinguishable across 4 seeds; the experiment bounds the effect at
-  roughly +/-0.15 rather than proving it zero. Three follow-ups narrowed down
-  why `z_gate` costs, ruling out two
-  plausible explanations: it is *not* the ~0.5 attenuation the gate applies
-  at init (initializing it open, `z ~ 0.98`, recovered only a sliver), and
-  *not* surrogate-gradient noise from adding another spiking module
-  (replacing it with a smooth non-spiking gate of identical shape landed in
-  the same band). What survives is the multiplicative `y_t * z_t` structure
-  itself -- every variant, spiking or smooth, open or closed, clusters
-  around the same degraded convergence -- compounded by the fact that the
-  model already has an input-dependent multiplicative output gate in `C(x)`
-  (`c_low_rank_t` modulates the state readout), so `z_gate` stacks a second
-  one on the same path. See the README for the full tables.
+  roughly +/-0.15 rather than proving it zero.
 
-  Scope limit worth stating plainly: this is **not** a finding that `z_gate`
-  is a bad idea. Upstream it is the standard configuration -- 48 of 67
-  `selectivespiking` job scripts pass `--z-gate`, including both current
-  pMNIST jobs and the run behind
-  `final_model_stacked_zgate_best95.58_ep168.pt`. Those runs use
-  `d_model=640`, `state_dim=1280`, `n_layers=6`, 1200 epochs; the
-  measurements here used `d_model=64`, `state_dim=128`, `n_layers=2`, ~1500
-  steps. So what was shown is that `z_gate` slows *early* convergence at
-  roughly a tenth the width and a small fraction of the training horizon --
-  not that it hurts final quality where it's actually used. Reverting the
-  default to `False` restores the original constructor signature; it is not
-  a recommendation to train without it.
+  Three follow-ups then tried to explain *why* `z_gate` costs convergence
+  (ruling out attenuation and surrogate-gradient noise, landing on the
+  multiplicative `y_t * z_t` structure by elimination) -- **but that whole
+  investigation turns out to rest on an effect that doesn't replicate.**
+  Every step in that chain, like the original `gin` reading, was single-seed.
+  Re-run at 3 seeds under the current default init: `z_off` 0.514 vs `z_on`
+  0.552 at step 600 (std ~0.14), `z_off` 0.923+/-0.056 vs `z_on`
+  0.952+/-0.003 at step 1000 -- no reliable difference, if anything a small
+  positive. The "0.654 vs 0.444, `z_gate` accounts for the entire regression"
+  reading does not hold up, and the mechanism investigation built on top of
+  it should be read as an investigation of noise, not a validated finding.
+
+  One thing from a further check does look real, though not resolved at 3
+  seeds: `z_gate`'s effect depends on which init it's paired with. Under the
+  *old, broken* init it looks harmful (`z_off` 0.848 vs `z_on` 0.743 at step
+  1000); under the *current, fixed* init it doesn't (0.923 vs 0.952). Likely
+  reading: `z_gate` goes through the same warm-start calibration as
+  `gin`/`dt`, so under the old init it was a third gate starting dead,
+  compounding the collapse rather than compensating for it -- once all three
+  gates start alive, the interaction disappears.
+
+  Bottom line: **no evidence `z_gate` needs to be avoided after the fixes in
+  this repo.** It also was never vestigial upstream -- it's the standard
+  configuration there (48 of 67 job scripts pass `--z-gate`, including both
+  current pMNIST jobs and the run behind
+  `final_model_stacked_zgate_best95.58_ep168.pt`, at `d_model=640`,
+  `state_dim=1280`, `n_layers=6`, 1200 epochs -- vs. `d_model=64`,
+  `state_dim=128`, `n_layers=2`, ~1000-1500 steps measured here). Reverting
+  the default to `False` restores the original constructor signature and
+  matches the published architecture; it is not a recommendation to train
+  without it. See the README for the full tables and the corrected account.
 
   Combined with this repo being the reference implementation for
   the paper it's named after -- so an unproven architecture change is a

@@ -175,68 +175,65 @@ seed" across two differently-configured scripts is not the same run -- seed 0
 gives 0.712 in the single-seed script and 0.640 in the multi-seed one for
 this reason. Only within-script comparisons are meaningful.)
 
-Three attempts to pin down *why* `z_gate` costs convergence, two of which
-falsified plausible-sounding explanations:
+Three attempts followed to pin down *why* `z_gate` costs convergence
+(attenuation? surrogate-gradient noise? the multiplicative structure?),
+landing on the multiplicative-structure explanation by elimination. **That
+whole investigation turned out to rest on an effect that doesn't replicate.**
+Every step in the chain above -- the isolation table, and all three follow-up
+tests -- was single-seed. When the `gin` reading was re-run at 4 seeds
+earlier in this file, its apparent effect (0.712 vs 0.654) turned out to be
+within noise. The same check applied to `z_gate`:
 
-- **Attenuation?** No. `z` starts at ~0.5 (its readout is zero-initialized,
-  and `sigmoid(0) = 0.5`) and only reaches ~0.61 by step 900, measured by
-  hooking the real forward pass -- so the SSM branch of every residual block
-  really is damped ~40-50% throughout. But initializing the gate *open*
-  (`z_gate.dec.bias = +4`, giving `z ≈ 0.98`) recovered only a sliver of the
-  gap (0.468 vs 0.444 at step 600, against baseline's 0.654). The damping is
-  a correlate, not the cause.
-- **Surrogate-gradient noise from adding another spiking module?** No.
-  Replacing `z_gate` with a smooth, non-spiking gate of identical shape and
-  init lands in the same band (0.454 at step 600). The spiking machinery
-  isn't what costs.
-- **The multiplicative structure itself?** This is what survives. Every
-  variant -- spiking or smooth, initialized closed or open -- clusters around
-  ~0.45 at step 600 versus baseline's 0.654. The one thing they share is
-  making the output a *product* of two learned quantities (`y_t * z_t`),
-  where the gradient into each factor is scaled by the other, so the readout
-  path and the gate have to co-adapt instead of being learned independently.
+| | z_off | z_on | delta |
+|---|---|---|---|
+| step 600 | 0.514 | 0.552 (std 0.14) | +0.038 |
+| step 1000 | 0.923 (std 0.056) | 0.952 (std 0.003) | +0.029 |
 
-Worth noting the model *already has* an input-dependent multiplicative output
-gate: `C(x)`. The readout is
-`(s_t @ c_proj_left * c_low_rank_t) @ c_proj_right`, where `c_low_rank_t` is
-exactly an input-dependent multiplicative modulation of the state readout.
-`z_gate` stacks a second one on the same signal path. That redundancy is the
-most concrete reading of why it costs in the regime measured here.
+Under the *current default init* (the fixes earlier in this file), 3 seeds
+show **no reliable difference from `z_gate`** -- the delta is smaller than the
+seed spread, and if anything slightly positive. The original "0.654 vs
+0.444, `z_gate` accounts for the entire regression" reading does not hold up.
+Explaining an effect is worthless if the effect wasn't real; the attenuation
+test, the smooth-gate test, and the `C(x)`-redundancy reasoning above should
+all be read as **an investigation of something that turned out to be noise**,
+kept here for the methodology rather than as a validated mechanism.
 
-(The conditioning argument in the last bullet is the surviving explanation by
-elimination plus the `C(x)` redundancy observation -- the alternatives were
-tested and ruled out, but the optimization-geometry claim itself wasn't
-measured directly.)
+One thing from a further check *does* look real, though not fully resolved
+at 3 seeds: `z_gate`'s effect depends on which init it's paired with.
 
-#### Important scope limit: this does *not* say `z_gate` is a bad idea
+| | z_off | z_on | delta |
+|---|---|---|---|
+| pre-fix (broken) init | 0.848 (std 0.171) | 0.743 (std 0.141) | -0.105 |
+| current (fixed) init | 0.923 (std 0.056) | 0.952 (std 0.003) | +0.029 |
 
-`z_gate` is not vestigial in the upstream research. It was added 2025-12-24
-as "Mamba-style output gating," and it became the standard configuration:
-**48 of 67** job scripts in `selectivespiking` pass `--z-gate`, including both
+Under the old, broken init, `z_gate` looks harmful; under the current fixed
+init, it doesn't. That's the opposite of what I'd originally guessed (that
+`z_gate` was compensating for dead `gin`/`dt`) -- the more likely reading is
+that `z_gate` goes through the same warm-start calibration as `gin`/`dt`, so
+under the old init it was a *third* gate starting dead, compounding the
+collapse rather than offsetting it. Once all three gates start alive, the
+interaction disappears. Still just 3 seeds per cell, so treat this as a
+plausible reading, not a settled one.
+
+#### So: is `z_gate` needed after the fixes in this repo?
+
+**No evidence that it needs to be avoided.** The claim that it hurts was
+premature -- built on one seed, then explained without re-checking the
+premise. Under the current default init, 3 seeds show no reliable cost.
+
+It also was never vestigial upstream. It was added to `selectivespiking` on
+2025-12-24 as "Mamba-style output gating" and became the standard
+configuration there: **48 of 67** job scripts pass `--z-gate`, including both
 current pMNIST jobs, the pMNIST baseline run ("Stacked + Z-gate"), and
-checkpoints named `final_model_stacked_zgate_best95.58_ep168.pt`. The
-constructor's `use_z_gate=False` is only a library default; the training
-scripts always pass it explicitly.
-
-That matters because the measurements above were taken far outside the regime
-where it's actually used:
-
-| | measured here | upstream pMNIST jobs |
-|---|---|---|
-| `d_model` | 64 | 640 |
-| `state_dim` | 128 | 1280 |
-| `n_layers` | 2 | 6 |
-| training | ~1500 steps (~1.6 epochs) | 1200 epochs |
-
-So what's established is narrow: **at ~1/10th the width and a small fraction
-of the training horizon, `z_gate` slows early convergence.** It is *not*
-established that it hurts final performance at the scale it's actually used --
-and on Selective Copying the gap had largely closed by step 1500 (0.996 vs
-1.000), which is what an early-convergence penalty rather than a
-final-quality penalty looks like. Gating mechanisms plausibly need both the
-capacity and the training budget to pay off. Don't read this section as a
-recommendation to disable `z_gate` in a real run; read it as "it costs early
-convergence at small scale, and its value at full scale was not tested here."
+checkpoints named `final_model_stacked_zgate_best95.58_ep168.pt`. This
+package's `use_z_gate=False` default is a library default matching the
+architecture as published, not a claim about what to use in training --
+those scripts always override it. All measurements here are also at a small
+fraction of real scale and training length (`d_model=64`/`state_dim=128`/
+`n_layers=2`/~1000-1500 steps here vs. `d_model=640`/`state_dim=1280`/
+`n_layers=6`/1200 epochs upstream), so none of this either confirms or rules
+out its value where it's actually used. If you're running real training,
+there's no finding here that argues against `--z-gate`.
 
 Combined with the fact that this repo is the reference implementation for
 [the paper](#4sm) -- so an unproven architecture change is also a
