@@ -132,8 +132,20 @@ initialized* model looks like (its starting weights), not its architecture.
 - `_step_from_precomputed`: `forward_vectorized`'s per-timestep loop body,
   exposed as its own method specifically so it can be wrapped in
   `torch.compile` (the whole loop is impractical to compile -- dynamo
-  unrolls it). Measured ~2.5x speedup at T=784 with ~1.6s one-time compile
-  cost; see the README's Performance section.
+  unrolls it). Measured ~2.5x forward-only speedup at T=784 with ~1.6s
+  one-time compile cost; a full training step (forward + backward + `Adam`)
+  measures 1.90x (3832ms -> 2013ms/step at batch 64) since backward and the
+  optimizer step aren't compiled. Larger batch sizes add further throughput
+  on top (overhead-bound loop, so batching amortizes it). `bf16` autocast
+  was tried and measured *slower* on this project's Turing GPU (no native
+  bf16 tensor cores); `torch.compile(mode="reduce-overhead")` (CUDA graphs)
+  was tried and fails both in eval mode (even with
+  `cudagraph_mark_step_begin()`, contrary to the error message's own
+  suggested fix) and in training mode (opaque `AssertionError`) -- would
+  need a real redesign of `self.s`/`syn_state` to static buffers, not
+  attempted given the correctness risk to the model's recurrent state for
+  an unclear payoff on top of what compiling already buys. See the
+  README's Performance section for all the numbers and hardware caveats.
 - Expanded test suite from 15 to 59 tests: causality, batch independence,
   determinism under `eval()`, gradient flow, `state_dict()` key stability,
   and the regressions above.

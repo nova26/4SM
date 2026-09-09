@@ -471,16 +471,68 @@ checks this holds, skipped when no GPU is available). These are single-GPU,
 single-run numbers from one machine, not a multi-seed benchmark suite --
 treat the ~2.5x as directional, not a guarantee for your hardware/shapes.
 
-`torch.compile(..., mode="reduce-overhead")` would go further via CUDA
-graphs, but conflicts out of the box with this model's stateful
-`self.s`/`syn_state` reassignment pattern (`RuntimeError: accessing tensor
-output of CUDAGraphs that has been overwritten...`) -- fixable, but it needs
-`torch.compiler.cudagraph_mark_step_begin()` calls and/or switching those
-attributes to static buffers updated via `.copy_()`, which wasn't attempted
-here. The original `selectivespiking` research codebase this was extracted
-from has a documented `--enable-cudagraphs` training flag, so a full CUDA
-graph capture of this exact bottleneck is known to be worth pursuing if
-`torch.compile` alone isn't enough for your use case.
+### What actually speeds up training (not just the forward pass)
+
+The 2.47x above is forward-only, under `torch.no_grad()`. What matters for
+training is the full step -- forward, backward, optimizer -- which dilutes
+that win somewhat: measured on `StackedSpikingSSM` (2 layers, `d_model=64`,
+`state_dim=128`, T=784, batch 64, `Adam`, one consistent GPU), **eager
+3832ms/step (17 samples/s) vs. `torch.compile`-default 2013ms/step (32
+samples/s), a 1.90x real training-step speedup** -- smaller than 2.47x
+(backward and the optimizer step aren't compiled here, only the forward
+loop body is), but still close to double throughput for one `torch.compile`
+call.
+
+Two more levers, same setup:
+
+- **Batch size.** The per-step loop is overhead-bound (see above), so a
+  bigger batch amortizes that overhead per sample: eager throughput goes
+  16 -> 30 -> 38 samples/s from batch 64 -> 128 -> 256 (wall time per step
+  grows much slower than the batch size does). Compiled: 32 -> 40 -> 46
+  samples/s over the same range -- a smaller relative gain, because
+  compiling already removed most of the per-step overhead batching would
+  otherwise amortize. Free throughput if your training recipe tolerates a
+  larger batch; whether accuracy-per-epoch holds at a bigger batch without
+  retuning the learning rate is a separate question this didn't test.
+- **`bf16` autocast: measured *slower*, not faster, on this GPU** (RTX 2080
+  Super / Turing) -- eager+bf16 4336ms/step vs. eager-fp32 3832ms/step;
+  compiled+bf16 4599ms/step vs. compiled-fp32 2013ms/step, over **2x
+  slower** than plain compiled fp32, with inductor printing "does not
+  support bfloat16 compilation natively, skipping" for every kernel. Turing
+  has no native bf16 tensor cores, so autocast only adds cast overhead here
+  with nothing to buy it back. This is a hardware fact, not a model fact --
+  on Ampere or newer (native bf16 tensor cores: A100, RTX 30/40-series,
+  H100) this would plausibly flip to a real win, but that's untested; don't
+  carry the "bf16 is slower" conclusion to different hardware.
+
+### CUDA graphs: tried, doesn't work out of the box, not worth pursuing yet
+
+`torch.compile(..., mode="reduce-overhead")` goes further via CUDA graphs,
+and was tried, not just flagged as an idea. As documented, it conflicts
+with this model's stateful `self.s`/`syn_state` reassignment pattern
+(`RuntimeError: accessing tensor output of CUDAGraphs that has been
+overwritten...`). The error message's own suggested fix --
+`torch.compiler.cudagraph_mark_step_begin()` before each step -- was tried
+and **did not resolve it**, even in eval mode with no gradients involved;
+the same error persists, because the hazard isn't about missing step
+boundaries, it's that `self.syn_state`/`self.s` are ordinary Python
+attributes carrying a graph-owned output tensor across iterations as the
+*next* iteration's input, which `mark_step_begin()` alone doesn't fix.
+Wrapping a training step (forward + `loss.backward()`) with `reduce-overhead`
+active fails outright with an unhelpful `AssertionError` before even getting
+to the tensor-overwrite question.
+
+The real fix -- switching `self.s` and `SpikingReadout.syn_state` to static
+buffers updated via `.copy_()` instead of reassigned each step -- is a
+recurrent-state redesign, not a flag flip, and it touches the exact state
+this model's selectivity flows and gradients depend on: getting it subtly
+wrong would be a correctness bug in the part of the codebase that matters
+most, for a payoff that's unclear on top of what `torch.compile`-default
+already buys (the per-step loop body is already down to ~2ms at batch 64
+after compiling). Given the `torch.compile`-default + larger-batch combination
+above gets real, verified wins with no correctness risk, that's the
+recommended path; CUDA graphs stay a documented option for someone with a
+specific reason to push further, not a default recommendation.
 
 ## Testing
 
