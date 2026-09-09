@@ -78,6 +78,18 @@ initialized* model looks like (its starting weights), not its architecture.
   "Tried and reverted" section for the full account; the per-channel code
   existed and was tested at commit `8af8f47` if you want to revisit it.
 
+- `dt_bias` (the initial operating point for each state channel's timestep,
+  currently a single scalar target repeated across all `N` channels) was
+  tested against a per-channel log-uniform spread across `[dt_min, dt_max]`,
+  matching how Mamba initializes its analogous bias, on the theory that
+  `dt`'s content-dependence is already per-channel but its *starting point*
+  isn't. Selective Copying, 4 seeds per arm: uniform ahead at all five
+  checkpoints (300 through 1500), e.g. 0.991+/-0.005 vs. 0.984+/-0.007 at
+  step 1500 -- most of the gap sits inside the noise band at n=4, so not
+  fully resolved as a real effect, but a consistent direction with no
+  reversal anywhere. No benefit found; not adopted. See the README's "Tried
+  and reverted: per-channel `dt_bias` init" section for the full table.
+
 ### Fixed
 
 - **Gate collapse**: every spiking gate (`gin`, `dt`) fired at exactly 0% at

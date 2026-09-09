@@ -242,6 +242,39 @@ changes were reverted. `gin` is back to `out_dim=1` and `use_z_gate` back to
 `False`. See `CHANGELOG.md` for the full sequence; the per-channel code path
 existed and was tested (commit `8af8f47`) if you want to revisit it.
 
+### Tried and reverted: per-channel `dt_bias` init
+
+`dt`/`B(x)` are already per-state-dimension in their *content-dependence*
+(the spiking gate reads the same input but decodes to `N` separate values via
+each channel's own decoder weights), but their *initial operating point*
+(`dt_bias`) is a single scalar target repeated across all `N` channels --
+every channel starts aimed at the same midpoint of `[dt_min, dt_max]`, and
+per-channel diversity only comes from the log-spaced init of `A` (see
+"Model" above). Mamba instead spreads its analogous `dt` bias log-uniformly
+across `[dt_min, dt_max]` per channel at init. Tested whether adopting that
+here helps, on the theory that giving `dt` its own diversity (not just `A`)
+might let it start closer to whatever timescale a given channel needs.
+
+Selective Copying, 4 seeds per arm, `z_gate` off, everything else identical:
+
+| step | uniform `dt_bias` (current) | per-channel `dt_bias` | diff |
+|---|---|---|---|
+| 300 | 0.184 +/- 0.064 | 0.140 +/- 0.060 | -0.044 |
+| 600 | 0.506 +/- 0.146 | 0.481 +/- 0.078 | -0.025 |
+| 900 | 0.887 +/- 0.106 | 0.833 +/- 0.121 | -0.055 |
+| 1200 | 0.979 +/- 0.021 | 0.963 +/- 0.023 | -0.016 |
+| 1500 | 0.991 +/- 0.005 | 0.984 +/- 0.007 | -0.007 |
+| runtime | 227s +/- 4 | 225s +/- 1 | ~0 |
+
+Uniform `dt_bias` is ahead at all five checkpoints, though most of the gaps
+sit inside or right at the noise band (n=4), so this isn't fully resolved as
+a real effect -- but it's a consistent direction with no hint of reversal
+anywhere, unlike the `gin` result above. No benefit was found from
+per-channel `dt_bias`, and it mildly, consistently trends worse, plausibly
+because `A`'s log-spacing already spans the full timescale range, so giving
+`dt` its own per-channel spread adds optimizer degrees of freedom without
+adding real diversity. Not adopted; `dt_bias` stays a single shared target.
+
 ### Known rough edges
 
 - `state_dim=1` is now handled (`c_rank` floors at 1 instead of dividing by
