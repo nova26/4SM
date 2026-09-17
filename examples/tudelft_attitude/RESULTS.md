@@ -176,6 +176,68 @@ to trust for the actual S4M-vs-LSTM comparison**; the fast sweep's specific
 accuracy numbers and ratios should not be cited as confirming or extending
 that finding without re-tuning LR/epochs for the new batch size first.
 
+## LR-retuned re-run (2026-09-17): 2x faster AND accurate -- but it revises the original finding
+
+Per-model LR/epoch retuning at batch=512 (found via a short search at H=100,
+see the "nano squeeze" section below for the same method applied further):
+s4m lr=2e-3/epochs=15 (linear scaling rule -- matched immediately); lstm
+lr=1e-3/epochs=30 (doubling epochs restored the *exact* total gradient-step
+count that batch=512 halved per epoch -- not an advantage, the fair
+equivalent of the original's 15 epochs at batch=256); mlp unchanged
+(confirmed insensitive to batch size). Full 15-task re-run: job
+`attsweeptuned_*`.
+
+**Timing: 4.10h -> 2.06h, 1.99x speedup**, holding even with lstm's doubled
+epoch count (lstm epochs cost ~1s each, so 30 vs 15 is free in absolute terms).
+
+**Accuracy: both s4m and lstm now match or beat the original batch=256 sweep**
+at every H -- this is the properly-tuned, trustworthy comparison the untuned
+`attsweepfast_` run failed to be.
+
+| H | S4M (orig -> tuned) | LSTM (orig -> tuned) |
+|---|---|---|
+| 25  | 5.305 -> 5.272 | 5.312 -> 5.195 |
+| 50  | 4.241 -> 4.138 | 4.737 -> 4.433 |
+| 100 | 2.597 -> 2.640 | 2.843 -> 2.711 |
+| 200 | 1.748 -> 1.733 | 2.614 -> **1.790** |
+| 400 | 1.161 -> 1.163 | 1.403 -> 1.363 |
+
+LSTM improved substantially everywhere, most dramatically at H=200 (-31.5%).
+
+**But the LSTM/S4M ratio shape changes, and this revises the headline finding:**
+
+| H | Ratio (original) | Ratio (tuned) |
+|---|---|---|
+| 25  | 1.001 | 0.985 |
+| 50  | 1.117 | 1.071 |
+| 100 | 1.095 | 1.027 |
+| 200 | **1.495** (peak) | 1.033 |
+| 400 | 1.208 | 1.172 |
+
+The original sweep's headline shape -- "S4M's edge over LSTM widens with
+context, peaking at H=200" -- **does not hold up once LSTM is given a fair
+training budget.** LSTM was under-trained specifically at H=200 in the
+original 15-epoch/batch=256 run (the biggest single accuracy jump anywhere
+in this whole retuning exercise); once fixed, most of that apparent "peak"
+closes. The more trustworthy picture, from the properly-tuned run: S4M holds
+a small, fairly flat edge over LSTM across the whole H range (ratio
+~0.98-1.17), not a dramatic widening one -- and at H=25 S4M actually loses
+narrowly to LSTM (0.985).
+
+**What still replicates cleanly:** the advantage over the no-memory MLP
+control. MLP/S4M ratio: 1.14x -> 5.19x (original) vs 1.16x -> 5.25x
+(tuned) -- essentially identical, dramatic, monotonic widening in both. This
+part of the enabling-signature story is robust to the training-budget fix;
+the LSTM-comparison part was not.
+
+**Read:** always retrain baselines to a fair, matched training budget before
+trusting a comparison shape -- an under-trained comparator can manufacture a
+signature-shaped artifact (widen-then-pullback) that a properly-tuned
+baseline erases. The real, robust finding from this whole investigation is
+narrower than first reported: S4M clearly and dramatically outperforms a
+no-memory model on real IMU data at every context length, and holds a small,
+roughly constant edge over a well-trained LSTM -- not a widening one.
+
 ---
 
 ## How small can S4M get? The "nano" squeeze (2026-09-17)
