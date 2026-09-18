@@ -676,6 +676,46 @@ single-threaded (compiled with plain `gcc -O2`, no special tuning).
 **~400-500x under the 2ms/500Hz budget**, and **~1,400-1,800x faster**
 than the framework-based eager path on the same hardware.
 
+## Not maxed out: compiler flags helped a little, the power mode is untested (2026-09-18)
+
+Swept `-O2` -> `-O3` -> `-march=native` -> `-ffast-math` -> `-Ofast -flto`:
+correctness stayed bit-identical (4.77e-07) at every level -- `-ffast-math`
+didn't measurably change the result -- while latency improved ~12%
+(4.59us -> 4.04us). Modest, because most of the workload's time is in
+`libm` transcendental calls (`expf`/`tanhf`/... -- ~70-90 of them per
+decision) that flags on our own code don't speed up.
+
+The bigger untested lever: the Jetson was measured in its default
+`MODE_15W_DESKTOP` power mode -- only 4 of 8 CPU cores online, `schedutil`
+dynamic frequency scaling rather than locked to max. `sudo nvpmodel -m 0 &&
+sudo jetson_clocks` would test the device's real max-performance state, but
+needs root, which wasn't available/attempted. Expected impact is small
+regardless: this workload is single-core and already ~4us, so more cores
+online doesn't help a non-parallelized single decision, and locked clocks
+would plausibly shave some percentage, not another order of magnitude --
+but this is an expectation, not a measurement, and is flagged here as
+exactly that rather than assumed.
+
+**Best verified build: `gcc -O3 -march=native -ffast-math -flto`, 4.04us/decision.**
+
+## Also worth being precise about: the Jetson AGX Xavier is not a microcontroller
+
+It's a full embedded computer -- 8-core out-of-order ARM Carmel CPU
+(~2.2GHz), a real discrete-class GPU, 32GB RAM, full Ubuntu Linux. The TU
+Delft paper's actual deployment target, a Teensy 4.0, is a genuine
+microcontroller: a single in-order Cortex-M7 core at ~600MHz, no OS,
+1MB RAM (roughly 32,000x less than the Jetson). The measured 4-5us is
+real and correctly measured, but on hardware meaningfully more capable
+than the reference system's actual target -- it does not by itself prove
+the code hits budget on a real Cortex-M7. A reasoned (clock speed +
+microarchitecture + transcendental-function-cost) estimate puts a
+Cortex-M7 port at roughly 7-20x slower, i.e. ~30-100us -- still 20-65x
+under the 2ms budget even at the pessimistic end -- but this is an
+estimate with real uncertainty bands, not a measurement, and is reported
+as such rather than quietly upgraded to a claim. Only actual Cortex-M7
+hardware (not available in this investigation) would close this out for
+real.
+
 ## Where this leaves the "is this worth a paper" question, for real this time
 
 The latency/hardware-deployment gap is now closed with a real, decisive,

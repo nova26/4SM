@@ -51,9 +51,19 @@ ticks, not just a handful.
 ## Build & run
 
 ```
-gcc -O2 -o pico_step pico_step.c -lm
+gcc -O3 -march=native -ffast-math -flto -o pico_step pico_step.c -lm
 ./pico_step
 ```
+
+Compiler flags were swept (`-O2` -> `-O3` -> `-march=native` ->
+`-ffast-math` -> `-Ofast -flto`) on the Jetson: correctness stayed
+bit-identical (4.77e-07 max diff) at every level -- `-ffast-math` did not
+measurably change the numerical result here -- while latency improved
+~12% (4.59us -> 4.04us). Modest, not the dominant win (that was removing
+the framework entirely); most of this workload's time is in `libm` calls
+(`expf`/`tanhf`/...) that flags on our own code don't speed up. Plain
+`-O2` still comfortably fits the budget if you'd rather not risk
+`-ffast-math` on a different config without re-checking correctness first.
 
 Re-running `export.py` (needs torch + this repo's `four_sm` on the path)
 regenerates the two headers from the checkpoint -- useful if you retrain,
@@ -61,6 +71,13 @@ or want a longer/different reference sequence for the correctness check.
 
 ## Caveats
 
+- Measured with the Jetson in its default `MODE_15W_DESKTOP` power mode
+  (4 of 8 CPU cores online, `schedutil` dynamic frequency scaling, not
+  locked to max). `sudo nvpmodel -m 0 && sudo jetson_clocks` would test
+  the device's actual max-performance state -- not done here (needs root,
+  not attempted without it). Expected impact is small: this workload is
+  single-core and ~4us already, so more cores won't help and locked clocks
+  would at most shave some percentage, not another order of magnitude.
 - This targets the exact `pico v3` architecture (`d_model=8, state_dim=16,
   gate_hidden=2, feat_dim=2, c_hidden=2, c_rank=2, n_layers=1,
   conv_kernel=4, use_z_gate=True`) and its specific trained weights --
