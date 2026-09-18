@@ -821,3 +821,48 @@ directory listing succeeds, every value read is permission-denied. Same
 `sudo` blocker as `nvpmodel`/`jetson_clocks` earlier in this
 investigation. Not reporting a number here rather than estimate one from
 nothing.
+
+## The "not maxed out" lever, resolved by a device reboot (2026-09-18)
+
+The device was reset (a plain reboot, not a wipe -- all prior work,
+binaries, and the 320MB test-set export survived untouched). That reboot
+happened to answer the previously-untested "max performance mode" question
+from the section above: the Jetson came back up in **`MAXN`** power mode
+(`nvpmodel -q` output), not the `MODE_15W_DESKTOP` every earlier number in
+this file was measured under -- all 8 CPU cores online (vs. 4/8 before),
+governor still `schedutil` but observed pinned at the hardware max
+(2265600 kHz) rather than scaling down. `sudo` remains password-blocked as
+before, so this wasn't something deliberately set here -- whatever the
+device's boot-time default is, it's `MAXN` now.
+
+Re-ran both the isolated microbenchmark and the tail-latency distribution
+under this new state, same binary, same build flags:
+
+| | MODE_15W_DESKTOP (earlier) | MAXN (post-reboot) |
+|---|---|---|
+| mean latency | 4.15 us | **3.05 us** (-26%) |
+| p50 | 3.94 us | **2.82 us** |
+| p95 | 4.83 us | **4.58 us** |
+| p99 | 7.52 us | **6.11 us** |
+| p99.9 | 26.59 us | **18.31 us** |
+| max (worst of 200,000) | 361.4 us | **88.1 us** (-76%) |
+
+The mean/percentiles all improved modestly (~15-25%), consistent with the
+earlier "expected impact is small, not another order of magnitude"
+prediction -- confirmed, not just assumed, this time. The more interesting
+change is the tail: the worst-observed call dropped from 361us to 88us,
+4.1x tighter. With all 8 cores online there's more scheduling headroom for
+the kernel to keep this single-threaded workload from getting preempted as
+badly, which fits the standing "OS scheduling jitter, not the model" read
+of that spike.
+
+**One number did NOT move:** the full held-out test-set evaluation
+(`pico_eval`, all 33,325 windows) still averaged 3.99us/decision --
+statistically the same as the earlier 4.02us, not the ~3.05us the isolated
+microbenchmark would suggest. That workload's per-window state-reset and
+file-I/O overhead dominates enough that raw CPU clock stops being the
+bottleneck -- a useful reminder that a clean microbenchmark number and a
+sustained real workload number can diverge, and both are worth reporting
+rather than picking the more flattering one. Accuracy was unaffected
+either way (identical 1.4498 deg mean MAE -- the math didn't change, only
+the clock).

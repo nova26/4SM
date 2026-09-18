@@ -105,13 +105,20 @@ or want a longer/different reference sequence for the correctness check.
 
 ## Caveats
 
-- Measured with the Jetson in its default `MODE_15W_DESKTOP` power mode
-  (4 of 8 CPU cores online, `schedutil` dynamic frequency scaling, not
-  locked to max). `sudo nvpmodel -m 0 && sudo jetson_clocks` would test
-  the device's actual max-performance state -- not done here (needs root,
-  not attempted without it). Expected impact is small: this workload is
-  single-core and ~4us already, so more cores won't help and locked clocks
-  would at most shave some percentage, not another order of magnitude.
+- Headline numbers above were measured in the Jetson's `MODE_15W_DESKTOP`
+  power mode (4 of 8 CPU cores online, `schedutil` dynamic frequency
+  scaling, not locked to max). A later device reboot (not requested for
+  this reason -- it just happened to answer the question) came back up in
+  `MAXN` mode (all 8 cores online) and re-measuring there showed a real,
+  modest gain: mean latency 4.15us -> 3.05us (-26%), and the tail
+  tightened a lot more than the mean -- worst-of-200,000 latency 361us ->
+  88us (-76%), consistent with less OS scheduling contention with more
+  cores online. The full test-set-eval average (which includes per-window
+  state-reset/I-O overhead, not just raw `step()` cost) barely moved,
+  3.99us vs. 4.02us -- see `RESULTS.md`'s "not maxed out, resolved by a
+  device reboot" section for the full before/after table. Root access to
+  force `MAXN` deliberately (`sudo nvpmodel -m 0 && sudo jetson_clocks`)
+  still wasn't available/attempted -- this was observed, not configured.
 - This targets the exact `pico v3` architecture (`d_model=8, state_dim=16,
   gate_hidden=2, feat_dim=2, c_hidden=2, c_rank=2, n_layers=1,
   conv_kernel=4, use_z_gate=True`) and its specific trained weights --
