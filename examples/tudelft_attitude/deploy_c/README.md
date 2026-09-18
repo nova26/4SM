@@ -34,6 +34,18 @@ across 13.33 million individual `step()` calls. Speed held too under
 sustained real workload: 53.63s total, averaging 4.02us/decision --
 matching the microbenchmark, not just a short warm loop.
 
+**Additional KPIs** (`pico_latency_dist.c`; memory measured directly, not
+estimated): tail latency is honest, not just a clean mean -- p50 3.94us,
+p99 7.52us, p99.9 26.59us, but a worst-observed spike of 361us (87x the
+median, still 5.5x under budget) from running as a normal process on a
+general-purpose Linux kernel with no real-time guarantees -- almost
+certainly OS scheduling jitter, not the model, and a failure mode a true
+bare-metal target wouldn't have at all. Memory: 316 bytes of persistent
+RAM (`sizeof(State)`), 2,292 bytes of weight storage, 4,236 bytes of our
+own code -- under 1% of the Teensy 4.0's 1MB RAM / 2MB flash on both
+axes. Power/energy: not measured -- the Jetson's INA3221 sensors need
+root, which wasn't available; not fabricated as a result.
+
 ## Files
 
 - `export.py` -- loads a trained `S4MFilter` checkpoint and a trained-model-

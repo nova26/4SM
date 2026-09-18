@@ -770,3 +770,54 @@ whole problem, and `step()` has ~15-20 distinct ops; and the actual
 reference hardware (a Teensy 4.0) has no GPU at all, so there's no real
 deployment scenario this would even apply to. GPU is the right tool for
 batched inference or training, not for one decision every 2ms.
+
+## Additional KPIs: tail latency and memory footprint (2026-09-18)
+
+Mean/median latency and test-set MAE don't tell the whole real-time-
+deployment story. Two more, plus one genuine blocker.
+
+**Tail latency, not just the mean** (200,000 individually-timed calls,
+same build as everywhere else):
+
+| Percentile | Latency |
+|---|---|
+| min | 3.90 us |
+| mean | 4.15 us (stddev 1.58 us) |
+| p50 | 3.94 us |
+| p95 | 4.83 us |
+| p99 | 7.52 us |
+| p99.9 | 26.59 us |
+| **max** | **361.4 us** |
+
+The median/p95 are rock-solid and match everything reported so far. The
+worst single call spiked to 361us -- 87x the median. Still 5.5x under the
+2ms budget, so it doesn't change the "does this fit" conclusion, but it's
+a real finding worth surfacing rather than letting the clean mean hide
+it: this runs as a normal process on a general-purpose Linux kernel, with
+no real-time guarantees (no `PREEMPT_RT`, no CPU isolation, no
+`SCHED_FIFO`). The spike is almost certainly OS scheduling jitter, not
+the model -- exactly the failure mode a true bare-metal microcontroller
+target (no OS scheduler at all) wouldn't have, another point in favor of
+that being the real remaining validation step.
+
+**Memory footprint** (measured directly, not estimated):
+
+| | Size |
+|---|---|
+| Persistent RAM (`State` struct, `sizeof` measured) | 316 bytes |
+| Weight storage (flash-resident, read-only) | 2,292 bytes |
+| Own compiled code (excl. ELF/dynamic-linking scaffolding) | 4,236 bytes |
+
+Against the Teensy 4.0's real budget (1MB RAM, 2MB flash): under 1% on
+both axes. (A fully statically-linked build's `.text` balloons to ~500KB
+-- that's glibc's entire libm/libc pulled in, not representative of a
+real embedded libc like newlib-nano; the 4,236-byte figure above is our
+own code's section from the normal dynamically-linked build, a much
+closer proxy.)
+
+**Power/energy: blocked, not fabricated.** The Jetson's INA3221 power
+sensors (`/sys/class/hwmon/hwmon{4,5}`) need root to actually read --
+directory listing succeeds, every value read is permission-denied. Same
+`sudo` blocker as `nvpmodel`/`jetson_clocks` earlier in this
+investigation. Not reporting a number here rather than estimate one from
+nothing.
