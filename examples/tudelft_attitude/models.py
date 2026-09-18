@@ -104,5 +104,21 @@ class S4MFilter(nn.Module):
         tok = self.post_ln(tok)
         return self.head(tok[-1])
 
+    def step(self, obs_t: torch.Tensor) -> torch.Tensor:
+        """One real-time decision. ``obs_t``: ``(B, obs_dim)`` -> ``(B, out_dim)``.
+        O(1) regardless of how many ticks have already been seen -- unlike
+        forward(), which resets state and reprocesses the whole H-length
+        window from scratch on every call (fine for offline batch training/
+        eval, unusable for a real control loop). Call reset_state() once per
+        episode, not once per tick, before the first call. Requires each
+        four_sm.SpikingSSMBlock layer's new step() method (adds real-time
+        inference support -- see that method's docstring for the rolling
+        causal-conv buffer this relies on)."""
+        tok = self.obs_proj(obs_t)                  # (B, d_model)
+        for layer in self.layers:
+            tok = layer.step(tok)
+        tok = self.post_ln(tok)
+        return self.head(tok)
+
 
 FILTER_BUILDERS = {"s4m": S4MFilter, "lstm": LSTMFilter, "mlp": MLPFilter}

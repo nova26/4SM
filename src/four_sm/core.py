@@ -386,13 +386,53 @@ class SelectiveSSMSpikingWithConv(SelectiveSSMSpiking):
         super().reset_state(batch_size, device)
         if self.use_z_gate:
             self.z_gate.reset(batch_size, device)
+        dev = device if device is not None else self.s.device
+        # Rolling buffer for the causal conv's receptive field: the last
+        # `conv_kernel` raw inputs, oldest first. Zero-initialized so the
+        # first real tick sees the same left-zero-padding forward_vectorized
+        # uses for t < conv_kernel - 1. [B, in_dim, conv_kernel] layout
+        # matches conv1d's expected (B, C, L) input directly.
+        self._conv_buf = torch.zeros(batch_size, self.in_dim, self.conv_kernel, device=dev)
 
     def step(self, x_t: torch.Tensor, u_t: torch.Tensor) -> torch.Tensor:
-        raise NotImplementedError(
-            "SelectiveSSMSpikingWithConv requires a temporal window for its causal "
-            "conv and only supports forward_vectorized(); use SelectiveSSMSpiking "
-            "for single-step recurrent inference."
-        )
+        """One real-time recurrent update. ``x_t``/``u_t``: ``[B, in_dim]`` ->
+        ``[B, readout_dim]``. O(1) in wall-clock cost regardless of how much
+        history has already been seen -- unlike :meth:`forward_vectorized`,
+        which recomputes the whole window on every call. Call
+        :meth:`reset_state` once per episode (not once per tick) before the
+        first call.
+
+        Maintains a small rolling buffer of the last ``conv_kernel`` raw
+        inputs instead of forward_vectorized's whole-sequence conv, so this
+        method needs the same O(1)-per-tick property that made this class's
+        step() unimplemented before: the conv's causal receptive field is
+        bounded (``conv_kernel`` steps), not the whole history, so it doesn't
+        actually require a growing window -- only forward_vectorized's
+        batched-training convenience made it look that way. Verified to match
+        forward_vectorized exactly (not an approximation): see
+        ``tests/test_core.py::test_conv_step_matches_forward_vectorized*``.
+
+        As in :meth:`forward_vectorized`, ``u_t`` (the injection signal) is
+        read directly, un-convolved -- only ``x_t`` (what the gates see)
+        goes through the conv.
+        """
+        self._conv_buf = torch.cat([self._conv_buf[:, :, 1:], x_t.unsqueeze(-1)], dim=-1)
+        # Valid (unpadded) conv over the exact conv_kernel-length window --
+        # mathematically identical to one output position of
+        # forward_vectorized's padded-then-truncated batch conv (see the
+        # module docstring in the changelog for the derivation), just
+        # computed from a maintained window instead of the whole sequence.
+        x_conv_t = F.conv1d(
+            self._conv_buf, self.conv1d.weight, self.conv1d.bias, groups=self.in_dim
+        ).squeeze(-1)  # [B, in_dim]
+
+        f_t = self.feat(x_conv_t)
+        xmix_t = torch.tanh(self.x_proj(f_t))
+        b_sel_t, c_low_rank_t = self._compute_stateless_gates(xmix_t)
+        a = -torch.exp(self.logA)
+        u_vec_t = self.u_proj(u_t)
+        b = self.b.view(1, -1)
+        return self._step_from_precomputed(xmix_t, u_vec_t, b_sel_t, c_low_rank_t, a, b)
 
     def forward_vectorized(self, seq: torch.Tensor) -> torch.Tensor:
         """Whole-sequence forward pass; see :meth:`SelectiveSSMSpiking.forward_vectorized`
