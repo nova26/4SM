@@ -62,5 +62,14 @@ class SpikingReadout(nn.Module):
         z = self.enc(x)
         spk = self.lif(z)
         y = self.dec(spk)
-        self.syn_state = self.syn_alpha * self.syn_state + (1 - self.syn_alpha) * y
-        return self.syn_state
+        new_syn_state = self.syn_alpha * self.syn_state + (1 - self.syn_alpha) * y
+        if torch.is_grad_enabled():
+            # Training: must stay a plain reassignment so each timestep's EMA
+            # state is a distinct autograd node -- see core.py's identical
+            # split for the state-space recurrence for the full rationale.
+            self.syn_state = new_syn_state
+        else:
+            # Inference: in-place so TorchScript tracing can replay this
+            # mutation correctly across repeated calls to a traced graph.
+            self.syn_state.copy_(new_syn_state)
+        return new_syn_state

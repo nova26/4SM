@@ -245,8 +245,26 @@ class SelectiveSSMSpiking(nn.Module):
         phi_t, beta_t = self._discretize(a, dt_t)
         Bx_t = b * b_sel_t * gin_t
         inj_t = beta_t * (Bx_t * u_vec_t)
-        self.s = phi_t * self.s + inj_t
-        c_intermediate = torch.matmul(self.s, self.c_proj_left)
+        new_s = phi_t * self.s + inj_t
+        if torch.is_grad_enabled():
+            # Training (forward_vectorized's BPTT loop): each timestep's
+            # state must stay a distinct autograd node, so this has to
+            # remain a plain reassignment -- an in-place buffer write here
+            # would corrupt the saved-tensor graph earlier timesteps'
+            # gradients depend on. Unchanged from before this method grew a
+            # real-time step() caller.
+            self.s = new_s
+        else:
+            # Inference (this class's step(), always called under
+            # torch.no_grad()): write into the registered buffer in place
+            # instead, so TorchScript tracing can see this as a genuine
+            # buffer mutation rather than a Python-level rebind it can't
+            # reliably replay across repeated calls to a traced graph --
+            # verified against forward_vectorized/step() disagreeing by
+            # ~2e-3 and growing before this fix; see
+            # tests/test_core.py::test_conv_step_is_traceable_and_correct.
+            self.s.copy_(new_s)
+        c_intermediate = torch.matmul(new_s, self.c_proj_left)
         return torch.matmul(c_intermediate * c_low_rank_t, self.c_proj_right)
 
     def step(self, x_t: torch.Tensor, u_t: torch.Tensor) -> torch.Tensor:
@@ -264,8 +282,17 @@ class SelectiveSSMSpiking(nn.Module):
         Bx = b * b_sel * gin
         inj = beta * (Bx * u_vec)
 
-        self.s = phi * self.s + inj
-        return torch.matmul(torch.matmul(self.s, self.c_proj_left) * c_low_rank, self.c_proj_right)
+        new_s = phi * self.s + inj
+        if torch.is_grad_enabled():
+            # Training: plain reassignment, each timestep a distinct
+            # autograd node -- see _step_from_precomputed's identical split
+            # for the full rationale (this method predates that one and
+            # duplicates its recurrence for the no-conv case).
+            self.s = new_s
+        else:
+            # Inference: in-place buffer write, trace-replay-safe.
+            self.s.copy_(new_s)
+        return torch.matmul(torch.matmul(new_s, self.c_proj_left) * c_low_rank, self.c_proj_right)
 
     def forward_vectorized(self, seq: torch.Tensor) -> torch.Tensor:
         """Whole-sequence forward pass, equivalent to calling :meth:`step` ``T`` times.
@@ -382,6 +409,14 @@ class SelectiveSSMSpikingWithConv(SelectiveSSMSpiking):
                 nn.init.constant_(self.z_gate.dec.bias, 0.0)
                 self._warm_start_gate(self.z_gate, gate_enc_gain, gate_enc_bias)
 
+        # Registered (not just a plain attribute) so step()'s in-place
+        # updates are genuine buffer mutations, not Python-level rebinds --
+        # see step()'s docstring. Placeholder shape/device; reset_state()
+        # replaces it wholesale each episode (batch size varies call to
+        # call, same as the base class already does for self.s), so this
+        # initial values never actually get read.
+        self.register_buffer("_conv_buf", torch.zeros(1, in_dim, conv_kernel), persistent=False)
+
     def reset_state(self, batch_size: int, device: torch.device | str | int | None = None) -> None:
         super().reset_state(batch_size, device)
         if self.use_z_gate:
@@ -416,14 +451,18 @@ class SelectiveSSMSpikingWithConv(SelectiveSSMSpiking):
         read directly, un-convolved -- only ``x_t`` (what the gates see)
         goes through the conv.
         """
-        self._conv_buf = torch.cat([self._conv_buf[:, :, 1:], x_t.unsqueeze(-1)], dim=-1)
+        # step() is inference-only (never called from forward_vectorized's
+        # training loop), so this buffer's update can always be in-place --
+        # no grad-mode conditional needed here, unlike self.s/syn_state.
+        new_conv_buf = torch.cat([self._conv_buf[:, :, 1:], x_t.unsqueeze(-1)], dim=-1)
+        self._conv_buf.copy_(new_conv_buf)
         # Valid (unpadded) conv over the exact conv_kernel-length window --
         # mathematically identical to one output position of
         # forward_vectorized's padded-then-truncated batch conv (see the
         # module docstring in the changelog for the derivation), just
         # computed from a maintained window instead of the whole sequence.
         x_conv_t = F.conv1d(
-            self._conv_buf, self.conv1d.weight, self.conv1d.bias, groups=self.in_dim
+            new_conv_buf, self.conv1d.weight, self.conv1d.bias, groups=self.in_dim
         ).squeeze(-1)  # [B, in_dim]
 
         f_t = self.feat(x_conv_t)
