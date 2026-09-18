@@ -866,3 +866,50 @@ sustained real workload number can diverge, and both are worth reporting
 rather than picking the more flattering one. Accuracy was unaffected
 either way (identical 1.4498 deg mean MAE -- the math didn't change, only
 the clock).
+
+## Power/energy: measured for real, closing the last blocked KPI (2026-09-18)
+
+The `sudo` blocker was the user's, not a permissions bug -- they ran
+`sudo tegrastats` themselves, which unblocked real power readings from the
+Jetson's INA3221 sensors. A first attempt at capturing power *during* the
+full 53s test-set eval was inconclusive (a backgrounded `sudo` prompt
+apparently delayed `tegrastats`'s actual start relative to the foreground
+workload, so the captured window only showed a ~0.8s burst of load, not
+~53s) -- flagged as such rather than used. Re-ran cleanly: this session
+launched `pico_eval` directly over SSH (no sudo needed for that binary)
+while the user watched `sudo tegrastats --interval 200` on the device
+directly, removing any cross-session timing ambiguity. The workload ran
+15:02:18-15:02:57 (39.05s this time -- MAXN mode again, faster than the
+earlier 53.63s/53.15s MODE_15W_DESKTOP-era runs); the captured high-CPU
+window in the log (15:02:13-15:02:57) lines up with that almost exactly,
+confirming the capture is trustworthy.
+
+| | Idle (steady-state, n=100 samples) | Under sustained inference (n=200 samples) | Delta |
+|---|---|---|---|
+| **SYS5V** (board input rail) | 1,700 mW | 2,334 mW | **+634 mW** |
+| CPU rail (tegrastats label) | 489 mW | 1,746 mW | +1,258 mW |
+| SOC rail (tegrastats label) | 697 mW | 2,079 mW | +1,381 mW |
+
+**Headline number, from the board-level SYS5V rail (most trustworthy --
+see caveat below):** running sustained inference costs **+634 mW** over
+idle, i.e. **~1.86 microjoules of energy per decision** (634mW x 39.05s /
+13,330,000 decisions). At 500Hz that's ~0.93 mW of continuous incremental
+power for the inference workload itself -- negligible next to what a
+Crazyflie's motors draw, though this Jetson devkit's own baseline
+(1.7W idle, before any inference) is itself far higher than the actual
+Teensy 4.0 target would draw at idle, so treat this as a relative
+"inference cost over this board's own baseline" number, not an absolute
+embedded power budget.
+
+**Caveat, reported rather than smoothed over:** the per-rail breakdown is
+internally inconsistent -- CPU (1,746mW) + SOC (2,079mW) alone already
+exceeds the total SYS5V (2,334mW) under load, which shouldn't happen if
+SYS5V is genuinely the parent supply for those sub-rails. Couldn't resolve
+this by checking the hwmon channel `*_label` files directly (also
+root-blocked, `Permission denied` even for label reads, not just values),
+so the exact rail topology on this specific carrier board is unverified.
+Reporting the SYS5V delta as the headline number because it's the single
+total-input-rail reading, least likely to double-count internal
+sub-rails, and flagging the CPU/SOC numbers as observed-but-not-fully-
+reconciled rather than asserting a rail topology this investigation
+couldn't independently confirm.

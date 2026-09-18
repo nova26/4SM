@@ -43,8 +43,18 @@ certainly OS scheduling jitter, not the model, and a failure mode a true
 bare-metal target wouldn't have at all. Memory: 316 bytes of persistent
 RAM (`sizeof(State)`), 2,292 bytes of weight storage, 4,236 bytes of our
 own code -- under 1% of the Teensy 4.0's 1MB RAM / 2MB flash on both
-axes. Power/energy: not measured -- the Jetson's INA3221 sensors need
-root, which wasn't available; not fabricated as a result.
+axes. Power/energy: **measured** (the user ran `sudo tegrastats` directly
+-- root was theirs to grant, not something this session could request) by
+diffing the board's SYS5V input rail during a clean, verified-aligned
+39.05s sustained `pico_eval` run against steady-state idle: **+634 mW**
+delta, i.e. **~1.86 microjoules/decision**. The per-rail breakdown
+(CPU/SOC channel labels) was internally inconsistent -- their sum exceeds
+the SYS5V total under load, and the hwmon `*_label` files needed to
+verify rail topology were themselves root-blocked -- so SYS5V (the single
+total-input-rail reading) is reported as the trustworthy number and the
+per-rail figures as observed but unreconciled. See `RESULTS.md`'s "Power/
+energy: measured for real" section for the full idle/load table and the
+first (discarded, mistimed) capture attempt.
 
 ## Files
 
