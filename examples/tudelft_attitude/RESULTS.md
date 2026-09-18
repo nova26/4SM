@@ -602,11 +602,93 @@ of O(1) real-time inference" (yes, now) -- it is not a literal
 microcontroller deployment number, which would need a real port (e.g. to
 C++ or a TinyML runtime) to measure honestly.
 
-**Where this leaves the "is this worth a paper" question:** this closes
-one of the real gaps identified earlier (no real latency/hardware
-validation) -- there is now a genuine, verified, non-trivial architectural
-fix (a documented package limitation removed, not just a benchmark trick)
-plus real numbers showing the smallest models fit a real system's actual
-real-time budget while the full-size one doesn't. Multi-seed rigor and an
-actual embedded deployment are still missing before this is publication-
-ready, but the latency story is no longer a hand-wave.
+**Where this leaves the "is this worth a paper" question (superseded below):**
+this closed one of the real gaps identified earlier (no real latency/
+hardware validation) -- a genuine, verified, non-trivial architectural fix
+plus numbers showing the smallest models fit the budget on an x86 server
+CPU proxy. That proxy turned out to be badly misleading -- see the real
+hardware results that follow.
+
+---
+
+## Real hardware: a Jetson AGX Xavier, and the x86 proxy was wrong (2026-09-18)
+
+Found a Jetson AGX Xavier physically connected via USB (L4T R35.6.5,
+JetPack 5.1.x era, PyTorch 2.0.0a0+nv23.3 with real Tegra GPU access
+confirmed, ARM Carmel CPU). Set up the `nano` branch fresh alongside an
+existing (untouched) `event-ssm-edge`/`selectivespiking` checkout already
+on the device, `--no-deps`/sys.path-based (no install needed, `four_sm` is
+pure Python) to avoid disturbing the Tegra-optimized PyTorch build.
+
+**Eager-mode `step()` latency on real hardware -- the x86 proxy was wrong:**
+
+| Config | x86 server CPU (earlier, misleading) | Jetson CPU (ARM Carmel) | Jetson GPU (Xavier CUDA) |
+|---|---|---|---|
+| Nano (823p) | 1.35 ms (fits) | 7.43 ms (over) | 4.16 ms (over) |
+| Pico v3 (573p) | 1.32 ms (fits) | 6.03 ms (over) | 4.22 ms (over) |
+| Standard (58,148p) | 2.96 ms (over) | 36.07 ms (over) | 7.96 ms (over) |
+
+Correctness still exact on real hardware (0 diff CPU, ~1e-7 GPU). But
+**none of the configs fit the 2ms/500Hz budget on actual target-class
+hardware** -- the x86 server CPU was simply a bad stand-in; this workload
+is overhead-bound (many tiny sequential ops, not FLOPs), and that overhead
+is proportionally far worse on an older embedded ARM core and small GPU
+than on a fast modern x86 server core.
+
+**`torch.jit.trace`: tried, found broken, partially fixed, hit a real
+external blocker.** Naive tracing gave a real, growing numerical error
+(1.96e-3 over 30 ticks) -- root cause: `four_sm`'s `self.s`/`_conv_buf`/
+`syn_state` were updated via plain Python reassignment, which
+`forward_vectorized`'s training loop needs (BPTT requires each timestep to
+be a distinct autograd node) but which TorchScript can't reliably replay
+across repeated calls to a traced graph. Fixed with a `torch.is_grad_
+enabled()` conditional -- reassignment when training, in-place buffer
+`.copy_()` when not -- verified zero regression (64/65 tests still pass,
+same pre-existing unrelated `torch.compile` failure as before) and a real
+4.6x error reduction (1.96e-3 -> 4.29e-4). Not a full fix: root-caused the
+remainder to `spikingjelly`'s own `LIFNode` (`self.v = self.jit_soft_
+reset(...)` in their `neuron.py`) using the identical plain-reassignment
+pattern, inside a dependency we don't control. Confirmed by reading their
+source directly, not inferred. Not pursued further (would mean patching or
+vendoring a third-party neuron implementation).
+
+## The real fix: a from-scratch C port, no framework at all
+
+Given the bottleneck was always framework overhead, not model size or
+math, the natural conclusion: remove the framework entirely. Wrote a
+complete C port of pico v3's `step()` (`examples/tudelft_attitude/
+deploy_c/`) -- every op (obs_proj, LayerNorm, causal conv via a rolling
+buffer, feat/x_proj, B(x)/C(x) gates, two spiking LIF gate readouts,
+diagonal-SSM discretize+recurrence, C-readout, z-gate, residual, post_ln,
+head) hand-derived from `four_sm`'s actual source and `spikingjelly`'s
+`LIFNode` eval-mode dispatch (a genuine Heaviside threshold at inference --
+the sigmoid surrogate only matters for backward/training). Weights come
+from the real trained `picov3sweep_s4m_h400` checkpoint, not random init.
+This is exactly what the reference TU Delft system itself does --
+hand-written C, no DL framework, on weaker hardware than this Jetson.
+
+**Correctness, checked before any speed number was trusted:** matches the
+real PyTorch model to float32 machine precision (max abs diff ~5e-7) over
+300 sequential ticks.
+
+**Result: 4.0-5.0 microseconds per decision** on the Jetson's ARM CPU,
+single-threaded (compiled with plain `gcc -O2`, no special tuning).
+**~400-500x under the 2ms/500Hz budget**, and **~1,400-1,800x faster**
+than the framework-based eager path on the same hardware.
+
+## Where this leaves the "is this worth a paper" question, for real this time
+
+The latency/hardware-deployment gap is now closed with a real, decisive,
+verified result -- not a proxy, not a hand-wave. A ~100x-compressed
+selective-SSM-with-spiking-gates model, deployed as dependency-free C on
+real embedded hardware, runs 400-500x faster than a real control loop
+needs. Combined with the earlier findings (the core signature survives
+compression, allocation and data matter more than raw size), this is now
+a genuinely complete, multi-part story: architecture -> compression ->
+correctness-verified real-time deployment -> real hardware numbers. What's
+still missing for actual publication: multi-seed statistical rigor
+throughout (everything in this whole investigation remains single-seed),
+and a true bare-metal microcontroller target rather than a Linux userspace
+binary on a Jetson (the C code itself has no OS dependency beyond
+`<math.h>`/`<time.h>`, so this is a much shorter remaining step than
+anything upstream of it was).
