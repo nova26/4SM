@@ -732,3 +732,17 @@ and a true bare-metal microcontroller target rather than a Linux userspace
 binary on a Jetson (the C code itself has no OS dependency beyond
 `<math.h>`/`<time.h>`, so this is a much shorter remaining step than
 anything upstream of it was).
+
+## Why CPU, not GPU
+
+The framework-based `step()` benchmark already measured GPU: 4.16-4.22ms/
+decision on the Xavier's CUDA cores -- faster than CPU eager mode
+(6-7.4ms) but still far over budget, and ~1000x slower than the C port's
+~4us. Not pursued further, deliberately: no parallelism to exploit (a
+real-time decision is one example, one timestep -- GPUs win on volume,
+and there's no volume here); GPU kernel launches carry their own fixed
+latency on top of the same per-op dispatch overhead that was already the
+whole problem, and `step()` has ~15-20 distinct ops; and the actual
+reference hardware (a Teensy 4.0) has no GPU at all, so there's no real
+deployment scenario this would even apply to. GPU is the right tool for
+batched inference or training, not for one decision every 2ms.

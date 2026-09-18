@@ -88,3 +88,27 @@ or want a longer/different reference sequence for the correctness check.
   deployment -- but the C code itself has no OS/Linux dependency beyond
   `<math.h>`/`<time.h>`, so porting to a real microcontroller toolchain is
   a much shorter step from here than from anywhere in the PyTorch path.
+
+## Why CPU, not GPU
+
+The framework-based `step()` benchmark already measured GPU: 4.16-4.22ms/
+decision on the Xavier's CUDA cores -- faster than CPU eager mode
+(6-7.4ms) but still far over budget, and **~1000x slower than this C
+port's ~4us**. Not pursued further, deliberately:
+
+- **No parallelism to exploit.** GPUs win by processing many things at
+  once; a real-time decision is one example, one timestep, right now.
+  `step()`'s handful of tiny matrix-vector products (state_dim=16 at
+  most) has nothing to parallelize.
+- **Kernel-launch overhead, the same disease, a worse dose.** The
+  framework path's bottleneck was always per-op dispatch overhead, not
+  compute (see the main `RESULTS.md`). GPU kernel launches carry their
+  own fixed latency on top of that, and `step()` has ~15-20 distinct ops
+  -- a hand-written CUDA kernel would still pay launch + CPU-GPU sync
+  cost for math that's already effectively free on one CPU core.
+- **The real target hardware has no GPU at all.** The TU Delft paper's
+  actual deployment, a Teensy 4.0, is a bare Cortex-M7 -- there's no GPU
+  option on that hardware class to optimize for in the first place.
+
+GPU is the right call for batched inference or training, not for "one
+drone needs one decision every 2ms."
