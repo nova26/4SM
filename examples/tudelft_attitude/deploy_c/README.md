@@ -24,6 +24,16 @@ same hardware. Correctness verified to float32 machine precision
 (max abs diff ~5e-7) against the real PyTorch model over 300 sequential
 ticks, not just a handful.
 
+**Does the speed cost any accuracy? No -- checked against the real,
+full, held-out test set, not just a numerical spot-check.** All 33,325
+windows of the actual test split (`log08.csv`, H=400, eval-stride=4),
+run through the C port with the exact same windowing/scaling `train.py`
+uses, gives **mean MAE 1.4498 deg vs. the PyTorch-reported 1.451 deg** --
+a 0.0012 deg difference, well within floating-point accumulation noise
+across 13.33 million individual `step()` calls. Speed held too under
+sustained real workload: 53.63s total, averaging 4.02us/decision --
+matching the microbenchmark, not just a short warm loop.
+
 ## Files
 
 - `export.py` -- loads a trained `S4MFilter` checkpoint and a trained-model-
@@ -47,6 +57,18 @@ ticks, not just a handful.
   no checkpoint, no four_sm needed at build/run time.
 - `picov3_h400_best.pt` -- the trained checkpoint `export.py` reads (kept
   for reproducibility of the export; not used by the C code itself).
+- `export_test_set.py` -- exports the real held-out test split (log08.csv)
+  as a binary file of (obs_hist, target) windows, using this project's own
+  `dataset.py` directly for exact windowing/scaling fidelity. Needs the
+  actual TU Delft dataset (not included -- see the main project README)
+  placed at `<data_dir>/Test/log08.csv`; run as
+  `python3 export_test_set.py <data_dir>`. Output (`test_windows.bin`,
+  ~320MB) is gitignored, not committed -- regenerate locally.
+- `pico_eval.c` -- reads `test_windows.bin`, runs every window through
+  `step()` (fresh state per window, matching the training-time eval
+  protocol), and reports mean MAE in degrees computed exactly the way
+  `train.py`'s `_eval()` does. Build: `gcc -O3 -march=native -ffast-math
+  -flto -o pico_eval pico_eval.c -lm`.
 
 ## Build & run
 

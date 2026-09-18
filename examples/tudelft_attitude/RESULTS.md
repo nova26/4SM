@@ -676,6 +676,30 @@ single-threaded (compiled with plain `gcc -O2`, no special tuning).
 **~400-500x under the 2ms/500Hz budget**, and **~1,400-1,800x faster**
 than the framework-based eager path on the same hardware.
 
+## Full held-out test-set evaluation: quality did not drop (2026-09-18)
+
+The 300-tick check above proves numerical fidelity, not that the actual
+reported accuracy number survives end to end -- so ran the real thing:
+all 33,325 windows of the actual held-out test set (`log08.csv`, H=400,
+eval-stride=4 -- identical windowing/scaling to every other reported
+number, generated via this project's own `dataset.py`, not reimplemented)
+through the C port, computing MAE exactly as `train.py`'s `_eval()` does.
+
+| | PyTorch (reported) | C port (this run) |
+|---|---|---|
+| mean MAE | 1.451 deg | **1.4498 deg** |
+
+Difference: 0.0012 deg (~0.08%) -- well within expected floating-point
+accumulation noise across 13.33 million individual `step()` calls
+(different summation order, different underlying libm implementation),
+not a real degradation. Speed held under sustained real workload too:
+53.63s total for 33,325 windows x 400 ticks, averaging **4.02us/decision**
+-- matching the earlier microbenchmark, not just a short warm loop.
+
+This closes the "does the C port's speed cost any accuracy" question for
+real: no, confirmed against the actual reported metric, not inferred from
+a numerical-fidelity proxy.
+
 ## Not maxed out: compiler flags helped a little, the power mode is untested (2026-09-18)
 
 Swept `-O2` -> `-O3` -> `-march=native` -> `-ffast-math` -> `-Ofast -flto`:
