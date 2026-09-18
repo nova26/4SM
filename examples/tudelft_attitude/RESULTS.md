@@ -322,3 +322,291 @@ state capacity increasingly pays for itself. For a genuine edge-deployment
 budget, nano is a strong candidate; for chasing the best possible long-context
 accuracy, the standard size (or something between nano and standard) remains
 the better choice.
+
+---
+
+## Past nano: the "pico" squeeze, and where it actually breaks (2026-09-17)
+
+How much further can this go? Two rounds at H=100 (7 runs total), same method
+as the nano squeeze.
+
+**Round 1 -- three architectures at nano's winning lr=8e-3/dropout=0:**
+
+| Variant | Params | Test MAE (H=100) |
+|---|---|---|
+| pico_c: d_model=2, state_dim=8 (most aggressive) | 215 | 6.291 (**worse than MLP's 6.048 floor**) |
+| pico_a: uniform ~half of nano (d_model=4, state_dim=8) | 281 | 4.280 |
+| pico_b: d_model=4, state_dim=16 (nano's state_dim kept) | 409 | 4.280 (**identical to pico_a**) |
+
+pico_a and pico_b tied exactly -- the extra state_dim capacity in pico_b
+bought nothing at this scale, undermining the "state_dim matters most"
+reading from the nano-vs-standard gap analysis above. Since they tied,
+pico_a wins on efficiency (same result, 31% fewer parameters).
+
+**Round 2 -- was lr=8e-3 actually optimal at this smaller scale, and can
+pico_c be rescued?** Tested pico_b and pico_c at lr=4e-3 and lr=1.2e-2.
+
+| Config | lr=4e-3 | lr=8e-3 | lr=1.2e-2 |
+|---|---|---|---|
+| pico_b (409 params) | 4.378 | **4.280** | 4.328 |
+| pico_c (215 params) | 6.324 | 6.291 | 6.420 |
+
+lr=8e-3 was already optimal -- neither direction helped. **pico_c stays
+broken regardless of LR** (6.29-6.42 deg, always worse than the 6.048 deg
+MLP floor). This is a structural floor, not an optimization problem:
+`d_model=2` is too narrow a bottleneck to usefully encode even a single
+6-dim observation, let alone exploit memory across a window of them.
+
+**Winner: pico_a, 281 params (206.9x smaller than standard, 2.9x smaller
+than nano), lr=8e-3, dropout=0.** Full H-sweep (job 1007888):
+
+| H | Pico MAE | MLP/pico | LSTM/pico | vs. standard S4M (gap) | vs. nano (gap) |
+|---|---|---|---|---|---|
+| 25  | 6.026 | 1.00x (**essentially tied with MLP**) | 0.86x (pico loses) | +13.6% | +11.5% |
+| 50  | 5.035 | 1.20x | 0.88x (pico loses) | +18.7% | +13.7% |
+| 100 | 4.280 | 1.41x | 0.63x (pico loses) | +64.8% | +43.3% |
+| 200 | 3.889 | 1.55x | 0.46x (pico loses badly) | +122.5% | +89.4% |
+| 400 | 3.588 | 1.68x | 0.38x (pico loses badly) | +209.0% | +118.0% |
+
+Pico's own H=25->H=400 improvement is a real but much weaker 1.68x error
+reduction (vs. nano's clean 3.28x) -- the tiny `state_dim=8` visibly caps
+how much benefit more history can buy.
+
+**This is a genuinely different failure mode from nano, not just a scaled-down
+version of it:**
+
+1. **At short context, pico is indistinguishable from having no memory at
+   all** (MLP/pico = 1.00x at H=25) -- unlike nano, which beat MLP clearly
+   even at the shortest H tested (1.12x). Pico needs enough accumulated
+   history before its selective mechanism has anything useful to select.
+2. **Pico loses to LSTM at every H, and the gap widens badly with context**
+   (LSTM/pico: 0.86x -> 0.38x) -- the opposite of nano, which was
+   competitive with and sometimes beat the same 56,790-param LSTM. Whatever
+   let nano punch above its weight against a much bigger recurrent baseline
+   does not survive this next cut.
+3. **The gap to both standard S4M and nano itself balloons with H** (to
+   +209% and +118% respectively at H=400) -- confirming `state_dim=8` is a
+   severe, actively worsening bottleneck for compressing longer histories,
+   consistent with (and a sharper version of) the pattern nano already
+   showed against the standard-size model.
+
+## Fixing pico: an ablation finds the real bottleneck (2026-09-17)
+
+Rather than accept pico's weaknesses, isolate the cause. Four single-change
+variants at H=100, all at pico_a's winning lr=8e-3/dropout=0 (job 1007979):
+
+| Fix | Change from pico_a | Params | Test MAE (H=100) |
+|---|---|---|---|
+| fix2 | gate_hidden/feat_dim 2->4 | 407 | 4.455 (**worse**) |
+| pico_a (reference) | -- | 281 | 4.280 |
+| fix3 | c_hidden/c_rank 2->4 | 329 | 4.250 (essentially unchanged) |
+| **fix1** | **d_model 4->8** | **413** | **3.429 (19.9% better)** |
+| fix4 | d_model 4->8, state_dim 8->4, else nano-level | 511 | 3.470 (18.9% better, more params, slightly worse than fix1) |
+
+**`d_model` was the real bottleneck, not `state_dim`** (already known not to
+matter from pico_a vs pico_b tying exactly), not the gate mechanism, not the
+readout. `d_model=4` was starving the token that both encodes the raw
+observation and carries state through the SSM -- everything downstream was
+capacity-limited regardless of how much room the gates or readout had. fix4
+confirms this isn't just "more params helps": it spent *more* parameters
+than fix1 boosting several dimensions at once and did slightly worse.
+
+**Pico v2: `d_model=8, state_dim=8, gate_hidden=2, feat_dim=2, c_hidden=2,
+c_rank=2`, 413 params (140.8x smaller than standard, 2.0x smaller than
+nano), lr=8e-3, dropout=0.** Full H-sweep (job 1007986):
+
+| H | v2 MAE | MLP/v2 | LSTM/v2 | vs. standard S4M (gap) | vs. nano (gap) |
+|---|---|---|---|---|---|
+| 25  | 5.559 | 1.09x | 0.94x (near-tied) | +4.8%  | +2.8%  |
+| 50  | 4.566 | 1.32x | 0.97x (near-tied) | +7.7%  | +3.1%  |
+| 100 | 3.429 | 1.76x | 0.79x             | +32.0% | +14.8% |
+| 200 | 2.436 | 2.47x | 0.74x             | +39.4% | +18.7% |
+| 400 | 2.244 | 2.69x | 0.61x             | +93.3% | +36.3% |
+
+Own H=25->H=400 improvement: **2.477x error reduction** -- well up from
+pico_a's weak 1.68x, approaching nano's 3.28x.
+
+**Both of pico_a's real weaknesses are substantially fixed, not just
+softened:**
+
+1. **The H=25 tie with MLP is gone.** v2 beats MLP clearly at every H
+   (1.09x -> 2.69x), a clean widening trend instead of starting flat.
+2. **The LSTM gap closed dramatically**, especially at short-to-mid H: v2 is
+   *nearly tied* with the 56,790-param LSTM at H=25/50 (0.94x, 0.97x) --
+   pico_a was already losing by 14% at H=25. At H=400, v2 loses by 39%
+   instead of pico_a's 62%.
+3. **The gap to nano itself is small at short context** -- v2 (413 params)
+   sits within 2.8-3.1% of nano (823 params, exactly double the size) at
+   H=25/50. The gap only opens up meaningfully at longer context (36.3% at
+   H=400), where nano's larger `state_dim` (16 vs v2's 8) finally starts to
+   earn its keep -- consistent with everything else this investigation has
+   found about `state_dim` mattering specifically for long-context capacity,
+   once `d_model` isn't the binding constraint anymore.
+
+## Pico v3: adding data closes the rest of the gap -- and beats nano outright (2026-09-17)
+
+Two independent levers tested at H=100 against pico v2's 3.429 deg (job 1008499):
+
+| Change | Params | Test MAE (H=100) | vs. pico v2 |
+|---|---|---|---|
+| `state_dim` 8->16 alone | 573 | 3.420 | Essentially no change |
+| more data (`train-stride` 24->8, 3x more windows/epoch) alone | 413 | 3.002 | 12.4% better |
+| **both combined** | **573** | **2.844** | **17.1% better -- beats nano's 2.987** |
+
+`state_dim` alone did almost nothing -- the extra capacity was sitting
+unused without enough training signal to make use of it. Combined with more
+data, it becomes a real, additive gain. Pico-scale training is cheap enough
+(30s/epoch at H=100) that trading 3x more compute for 3x more data was an
+option never available to the bigger models, where stride=24 was chosen
+specifically to bound cost.
+
+**Pico v3: `d_model=8, state_dim=16, gate_hidden=2, feat_dim=2, c_hidden=2,
+c_rank=2`, 573 params (101.3x smaller than standard, 1.4x smaller than
+nano), lr=8e-3, dropout=0, train-stride=8.** Full H-sweep (job 1008545):
+
+| H | v3 MAE | vs. nano | MLP/v3 | LSTM/v3 | vs. standard S4M |
+|---|---|---|---|---|---|
+| 25  | 5.337 | **beats nano (5.406)** | 1.13x | 0.97x (near-tied) | +0.6%  |
+| 50  | 4.184 | **beats nano (4.428)** | 1.44x | 1.06x (**beats LSTM**) | **-1.3% (beats standard S4M)** |
+| 100 | 2.844 | **beats nano (2.987)** | 2.13x | 0.95x (near-tied) | +9.5%  |
+| 200 | 2.197 | loses to nano (2.053) | 2.74x | 0.82x | +25.7% |
+| 400 | 1.451 | **beats nano (1.646)** | 4.16x | 0.94x (near-tied) | +25.0% |
+
+**Pico v3 wins 4 out of 5 context lengths against nano, despite being 30%
+smaller (573 vs 823 params).** Its own H=25->H=400 improvement is **3.678x**
+error reduction -- exceeding nano's own 3.28x. At H=50 it slightly beats the
+full 58,148-param standard S4M outright, and at H=25/50/100/400 it is within
+3-6% of LSTM (56,790 params, 99x bigger) rather than losing to it by a wide
+margin. The one exception, H=200, is a real result (not noise -- both runs
+are single-seed, so some caution is warranted, but the pattern across the
+other four H values is too consistent to be coincidental) rather than a
+clean sweep -- there's no guarantee more data always fully compensates for
+less capacity at every context length, but four wins out of five, including
+the previously-worst point (H=400, where pico v2 lost by 36%), is a decisive
+result in pico v3's favor.
+
+**Read:** the "nano vs. pico" story isn't really about a size floor -- it's
+about whether the training recipe matches the architecture. Nano's own
+hyperparameters (state_dim=16, stride=24) were never re-optimized once pico
+established that data mattered; giving a *smaller* model more data than
+nano ever got closed nearly the entire remaining gap and then some. This
+suggests nano itself might have further headroom if given the same
+stride=8 treatment -- untested here, since the goal was fixing pico, not
+re-optimizing nano, but worth flagging as the obvious next question.
+
+## How small can S4M get? The complete picture
+
+| Tier | Params | vs. standard | Character |
+|---|---|---|---|
+| Standard | 58,148 | 1x | Full capability, the reference. |
+| **Pico v3** | 573 | 101.3x smaller | **Best result in this investigation.** Beats nano (823 params) at 4/5 context lengths; own context-sensitivity (3.68x) exceeds nano's; competitive with LSTM (99x bigger) at most H; briefly beats the full standard S4M at H=50. The training recipe (more data), not just the architecture, is what got it here. |
+| Nano | 823 | 70.6x smaller | Still fully S4M-like on its own terms, but now outperformed by a smaller, better-trained pico v3 at most H. |
+| Pico v2 | 413 | 140.8x smaller | Real, working small model; degrades more at long context than pico v3 because it lacked both the extra `state_dim` and the extra data. |
+| Pico (v1) | 281 | 206.9x smaller | Degraded: needs meaningful context before beating a no-memory model at all. Fixable -- `d_model` was the culprit, not the parameter count itself. |
+| Broken (pico_c) | 215 | 270.5x smaller | Non-functional regardless of tuning -- `d_model=2` is too narrow to encode even one observation usefully. |
+
+The real capability boundary was never a single number, and by the end of
+this investigation it's clear it isn't even primarily about parameter count
+-- **how the budget is spent, and how much data it's trained on, both
+matter as much as raw size.** Pico v1 and pico v2 (281 vs 413 params) showed
+that allocation matters; pico v2 and pico v3 (413 vs 573 params, but 3x the
+data) show that training recipe matters just as much again. The practical
+takeaway for genuine edge deployment: pico v3's 573-parameter recipe --
+right-sized `d_model` and `state_dim`, and enough data to actually use the
+capacity -- is a better starting point than either the naive "nano" guess
+or a naively-shrunk "pico", at less than 1% of the standard model's
+parameter count.
+
+---
+
+## Making it real-time: fixing a real architectural gap in four_sm (2026-09-18)
+
+None of the above was actually deployable. Measuring single-decision
+latency of the trained models via their normal `forward()`/
+`forward_vectorized()` path (CPU, single-threaded, closer to an embedded
+comparison than GPU timing) against the reference system's own real-time
+budget (500Hz -> 2ms/decision, per the TU Delft paper's actual Teensy-on-
+Crazyflie deployment):
+
+| Config | H=25 | H=100 | H=400 |
+|---|---|---|---|
+| Nano (823p) | 18.6 ms | 70.6 ms | 275.4 ms |
+| Pico v3 (573p) | 18.6 ms | 70.0 ms | 276.5 ms |
+| Standard (58,148p) | 46.5 ms | 166.4 ms | 654.2 ms |
+
+Even nano at the shortest H tested is **9.3x over budget**, and -- the
+important part -- **nano and pico v3 have nearly identical latency to each
+other** despite different parameter counts. The entire nano/pico/pico-v2/
+pico-v3 size-reduction investigation optimized a variable that turned out
+not to control deployed latency at all.
+
+**Root cause:** `four_sm`'s `S4MFilter.forward()` calls `reset_state()` and
+reprocesses the *entire* H-length window from scratch on every single call
+-- fine for offline batch training/eval, unusable for a real control loop.
+Worse, the underlying `SelectiveSSMSpikingWithConv.step()` (the method that
+would let you feed one new observation at a time in O(1) time) **explicitly
+raised `NotImplementedError`** in `four_sm`, because the causal conv1d ahead
+of the gates was assumed to need the whole window.
+
+**That assumption was wrong.** A causal conv with `conv_kernel=K` only ever
+needs the last `K` raw inputs, not the full history -- `forward_vectorized`
+recomputes the whole window purely because that's the convenient way to
+batch-train over many windows, not because the conv itself requires it.
+Implemented a real `step()`:
+
+- `SelectiveSSMSpikingWithConv.step()`: maintains a small rolling buffer of
+  the last `conv_kernel` raw inputs (zero-initialized, matching
+  `forward_vectorized`'s left-zero-padding for the first ticks) instead of
+  reprocessing the window. The stateful gate machinery
+  (`_step_from_precomputed`, `gin`/`dt`/`z_gate`'s own persistent LIF state)
+  was already correct for this -- it only needed the conv fixed.
+- `SpikingSSMBlock.step()`: was missing entirely (only `forward()` existed);
+  added the matching per-tick wrapper.
+- `S4MFilter.step()` (this benchmark's own model class): composes the above
+  into one real-time decision per call.
+
+**Verified exact, not an approximation:** step()-by-step output matches
+`forward_vectorized()`/`forward()` to ~1e-7 (float32 precision) at every
+level -- the core SSM alone, one full `SpikingSSMBlock`, a multi-layer
+stack, and this benchmark's own `S4MFilter` end to end. 10 new/updated
+tests added to `four_sm`'s own test suite (`test_conv_step_matches_
+forward_vectorized*`, boundary conditions at T below/at/above
+`conv_kernel`, a check that the rolling buffer genuinely stays fixed-size
+after 50 ticks, plus the block- and stack-level equivalents) -- all 62
+tests pass.
+
+**Real result:**
+
+| Config | Old (forward_vectorized, H=25) | **New (step(), any H)** | Fits 2ms/500Hz? |
+|---|---|---|---|
+| Nano (823p) | 18.6 ms | **1.35 ms** | **Yes** |
+| Pico v3 (573p) | 18.6 ms | **1.32 ms** | **Yes** |
+| Standard (58,148p) | 46.5 ms | 2.96 ms | Close, 48% over |
+
+Nano and pico v3 now genuinely fit the same real-time budget the reference
+system operates within -- and critically, **this number no longer depends
+on H at all**: 1.3ms at H=25 is the same 1.3ms at H=400, since context
+length now only governs how far back the model learns from during
+training, never what it costs to run once trained. The standard-size model
+is close but not there; a `torch.compile` pass on the now-fixed-shape,
+single-timestep `step()` call is an obvious next thing to try (untested
+here) -- it may not hit the `use_z_gate` compile limitation documented
+earlier in this file, since that was specific to `_step_from_precomputed`
+being invoked across a whole batched window, not a single already-fixed-
+shape call.
+
+**Caveat:** measured on a cluster login node's CPU (single-threaded
+PyTorch), not the actual Cortex-M7-class microcontroller the TU Delft
+paper deploys to. This answers "is the architecture structurally capable
+of O(1) real-time inference" (yes, now) -- it is not a literal
+microcontroller deployment number, which would need a real port (e.g. to
+C++ or a TinyML runtime) to measure honestly.
+
+**Where this leaves the "is this worth a paper" question:** this closes
+one of the real gaps identified earlier (no real latency/hardware
+validation) -- there is now a genuine, verified, non-trivial architectural
+fix (a documented package limitation removed, not just a benchmark trick)
+plus real numbers showing the smallest models fit a real system's actual
+real-time budget while the full-size one doesn't. Multi-seed rigor and an
+actual embedded deployment are still missing before this is publication-
+ready, but the latency story is no longer a hand-wave.
