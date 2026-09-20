@@ -107,10 +107,82 @@ def test_with_conv_variant_output_shape():
     assert torch.isfinite(out).all()
 
 
-def test_with_conv_variant_step_not_supported():
-    conv_core = SelectiveSSMSpikingWithConv(in_dim=1, state_dim=8, feat_dim=4, readout_dim=4)
-    with pytest.raises(NotImplementedError):
-        conv_core.step(torch.zeros(1, 1), torch.zeros(1, 1))
+def test_conv_step_matches_forward_vectorized():
+    """step() maintains a bounded rolling buffer for the causal conv instead
+    of forward_vectorized()'s whole-window recompute -- this is the O(1)
+    real-time inference path (see step()'s docstring). Must agree with
+    forward_vectorized() exactly, the same property test_step_matches_
+    forward_vectorized checks for the no-conv base class."""
+    conv_core = SelectiveSSMSpikingWithConv(
+        in_dim=3, state_dim=16, gate_hidden=8, readout_dim=4, feat_dim=8, conv_kernel=4
+    )
+    T, B = 15, 3
+    seq = torch.rand(T, B, 3)
+
+    conv_core.reset_state(B)
+    vectorized = conv_core.forward_vectorized(seq)
+
+    conv_core.reset_state(B)
+    stepwise = torch.stack([conv_core.step(seq[t], seq[t]) for t in range(T)], dim=0)
+
+    torch.testing.assert_close(vectorized, stepwise, atol=1e-5, rtol=1e-4)
+
+
+def test_conv_step_matches_forward_vectorized_when_gates_actually_fire():
+    """Same as above, with the gates (and z_gate) forced to spike so
+    agreement can't be a coincidence of a constant, never-firing gate."""
+    conv_core = SelectiveSSMSpikingWithConv(
+        in_dim=3, state_dim=16, gate_hidden=8, readout_dim=4, feat_dim=8,
+        conv_kernel=4, use_z_gate=True,
+    )
+    with torch.no_grad():
+        conv_core.gin.enc.weight.mul_(20.0)
+        conv_core.gin.dec.bias.add_(0.5)
+        conv_core.dt.enc.weight.mul_(20.0)
+        conv_core.dt.dec.bias.add_(0.5)
+        conv_core.z_gate.enc.weight.mul_(20.0)
+        conv_core.z_gate.dec.bias.add_(0.5)
+
+    T, B = 10, 3
+    seq = torch.rand(T, B, 3)
+
+    conv_core.reset_state(B)
+    vectorized = conv_core.forward_vectorized(seq)
+
+    conv_core.reset_state(B)
+    stepwise = torch.stack([conv_core.step(seq[t], seq[t]) for t in range(T)], dim=0)
+
+    torch.testing.assert_close(vectorized, stepwise, atol=1e-5, rtol=1e-4)
+
+
+def test_conv_step_matches_forward_vectorized_at_kernel_boundary():
+    """T shorter than, equal to, and one more than conv_kernel all exercise
+    different amounts of the zero-padded region of the rolling buffer --
+    check each explicitly rather than trusting one T to cover all of them."""
+    conv_core = SelectiveSSMSpikingWithConv(
+        in_dim=2, state_dim=8, gate_hidden=4, readout_dim=4, feat_dim=4, conv_kernel=4
+    )
+    B = 2
+    for T in (1, 3, 4, 5):
+        seq = torch.rand(T, B, 2)
+        conv_core.reset_state(B)
+        vectorized = conv_core.forward_vectorized(seq)
+        conv_core.reset_state(B)
+        stepwise = torch.stack([conv_core.step(seq[t], seq[t]) for t in range(T)], dim=0)
+        torch.testing.assert_close(vectorized, stepwise, atol=1e-5, rtol=1e-4)
+
+
+def test_conv_step_is_o1_buffer_not_growing():
+    """The whole point: the rolling buffer must stay conv_kernel-sized no
+    matter how many ticks have been stepped, not grow with history."""
+    conv_core = SelectiveSSMSpikingWithConv(
+        in_dim=1, state_dim=8, feat_dim=4, readout_dim=4, conv_kernel=4
+    )
+    B = 2
+    conv_core.reset_state(B)
+    for _ in range(50):
+        conv_core.step(torch.rand(B, 1), torch.rand(B, 1))
+    assert conv_core._conv_buf.shape == (B, 1, 4)
 
 
 def test_with_conv_gradients_flow_to_all_parameters():

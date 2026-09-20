@@ -116,3 +116,66 @@ def test_stacked_spiking_ssm_eval_mode_is_deterministic():
     out2 = model.forward_vectorized(seq)
 
     torch.testing.assert_close(out1, out2)
+
+
+def test_spiking_ssm_block_step_matches_forward():
+    """step() (O(1) real-time path) must agree with forward() (whole-window
+    batch path) exactly, same property core.py's step()/forward_vectorized()
+    tests check one level down."""
+    d_model = 8
+    block = SpikingSSMBlock(d_model=d_model, state_dim=16, gate_hidden=8, feat_dim=8, dropout=0.0)
+    block.eval()
+    T, B = 12, 3
+    x = torch.randn(T, B, d_model)
+
+    block.reset_state(B)
+    batched = block(x)
+
+    block.reset_state(B)
+    stepwise = torch.stack([block.step(x[t]) for t in range(T)], dim=0)
+
+    torch.testing.assert_close(batched, stepwise, atol=1e-5, rtol=1e-4)
+
+
+def test_spiking_ssm_block_step_matches_forward_with_z_gate():
+    d_model = 8
+    block = SpikingSSMBlock(
+        d_model=d_model, state_dim=16, gate_hidden=8, feat_dim=8, dropout=0.0, use_z_gate=True
+    )
+    block.eval()
+    T, B = 9, 2
+    x = torch.randn(T, B, d_model)
+
+    block.reset_state(B)
+    batched = block(x)
+
+    block.reset_state(B)
+    stepwise = torch.stack([block.step(x[t]) for t in range(T)], dim=0)
+
+    torch.testing.assert_close(batched, stepwise, atol=1e-5, rtol=1e-4)
+
+
+def test_stacked_spiking_ssm_streaming_matches_batched():
+    """A multi-layer stack, stepped one tick at a time layer-by-layer, must
+    match the whole-window batched forward_vectorized() exactly -- the
+    actual real-time deployment path (e.g. event-ssm-edge's S4MFilter)."""
+    d_model = 8
+    model = StackedSpikingSSM(n_layers=2, d_model=d_model, state_dim=16, gate_hidden=8,
+                               feat_dim=8, dropout=0.0)
+    model.eval()
+    T, B = 10, 2
+    seq = torch.rand(T, B, 1)
+
+    model.reset_state(B)
+    batched = model.forward_vectorized(seq)
+
+    model.reset_state(B)
+    outs = []
+    for t in range(T):
+        x = model.input_proj(seq[t])
+        for layer in model._typed_layers():
+            x = layer.step(x)
+        outs.append(model.final_norm(x))
+    stepwise = torch.stack(outs, dim=0)
+
+    torch.testing.assert_close(batched, stepwise, atol=1e-5, rtol=1e-4)

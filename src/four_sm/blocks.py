@@ -73,6 +73,21 @@ class SpikingSSMBlock(nn.Module):
         x_ssm = self.ssm.forward_vectorized(self.norm(x))
         return residual + self.dropout(x_ssm)
 
+    def step(self, x_t: torch.Tensor) -> torch.Tensor:
+        """``x_t``: ``[B, d_model]`` -> ``[B, d_model]``. O(1) real-time
+        counterpart to :meth:`forward` -- see
+        :meth:`SelectiveSSMSpikingWithConv.step`. Call :meth:`reset_state`
+        once per episode (not once per tick) before the first call.
+        Dropout must be off (``.eval()``) for this to agree with
+        ``forward()``: :class:`nn.Dropout` samples an independent mask per
+        call, so per-tick calls and one batched call over the same steps
+        only match deterministically when dropout is a no-op, same as any
+        other eval-vs-train distinction in this codebase."""
+        residual = x_t
+        normed_t = self.norm(x_t)
+        x_ssm = self.ssm.step(normed_t, normed_t)
+        return residual + self.dropout(x_ssm)
+
 
 class StackedSpikingSSM(nn.Module):
     """Stack of :class:`SpikingSSMBlock` layers with a scalar input projection.

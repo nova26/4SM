@@ -12,3 +12,10 @@ dist/
 *.ckpt
 .idea/
 .vscode/
+
+# examples/tudelft_attitude/deploy_c/: generated test-set binary (~320MB,
+# regenerate with export_test_set.py) and compiled binaries.
+examples/tudelft_attitude/deploy_c/test_windows.bin
+examples/tudelft_attitude/deploy_c/pico_step
+examples/tudelft_attitude/deploy_c/pico_eval
+examples/tudelft_attitude/deploy_c/*.o
