@@ -2,6 +2,7 @@ import pytest
 import torch
 
 from four_sm import SelectiveSSMSpiking, SelectiveSSMSpikingWithConv
+from four_sm.functional import safe_beta
 
 
 @pytest.fixture
@@ -395,3 +396,98 @@ def test_gin_is_a_global_scalar(core):
     shape so it doesn't silently drift back without going through the same
     kind of real-task evidence next time."""
     assert core.gin.dec.out_features == 1
+
+
+# ---------------------------------------------------------------------------
+# Opt-in options for high-dimensional inputs: direct_gates, unit_gain_state
+# ---------------------------------------------------------------------------
+
+
+def test_new_options_default_to_the_original_behaviour():
+    """Both flags default to False, so existing models, checkpoints and results are unchanged."""
+    torch.manual_seed(1)
+    default = SelectiveSSMSpikingWithConv(in_dim=8, state_dim=16, gate_hidden=8, readout_dim=8, feat_dim=8)
+    torch.manual_seed(1)
+    explicit = SelectiveSSMSpikingWithConv(
+        in_dim=8, state_dim=16, gate_hidden=8, readout_dim=8, feat_dim=8, direct_gates=False, unit_gain_state=False
+    )
+    assert default.state_dict().keys() == explicit.state_dict().keys()
+    seq = torch.randn(10, 2, 8)
+    default.reset_state(2)
+    explicit.reset_state(2)
+    torch.testing.assert_close(default.forward_vectorized(seq), explicit.forward_vectorized(seq))
+    a = -torch.exp(default.logA)
+    dt = torch.full((2, 16), 0.05)
+    phi, beta = default._discretize(a, dt)
+    torch.testing.assert_close(beta, safe_beta(a, dt))  # the original ~dt gain, unchanged
+
+
+def test_unit_gain_state_makes_the_state_a_moving_average():
+    """With beta = 1 - phi a constant injection settles to that injection (gain 1);
+    with the default beta ~ dt it settles to roughly injection * dt / (1 - phi), hundreds of times larger
+    for slow channels."""
+    core = SelectiveSSMSpiking(in_dim=1, state_dim=8, gate_hidden=4, readout_dim=4, feat_dim=4, unit_gain_state=True)
+    a = -torch.exp(core.logA)
+    dt = torch.full((1, 8), 0.1)
+    phi, beta = core._discretize(a, dt)
+    torch.testing.assert_close(beta, 1.0 - phi)
+    s = torch.zeros(1, 8)
+    for _ in range(20000):
+        s = phi * s + beta * 1.0
+    # slow channels (phi ~ 1) take long to settle; the fast ones must be at 1 already
+    assert torch.allclose(s[:, :2], torch.ones(1, 2), atol=1e-3)
+    assert torch.all(s <= 1.0 + 1e-4)
+    default = SelectiveSSMSpiking(in_dim=1, state_dim=8, gate_hidden=4, readout_dim=4, feat_dim=4)
+    phi_d, beta_d = default._discretize(-torch.exp(default.logA), dt)
+    assert (beta_d / (1.0 - phi_d)).max() > 10.0  # the default gain is far above 1 for slow channels
+
+
+def test_direct_gates_require_feat_dim_equal_to_in_dim():
+    with pytest.raises(ValueError, match="feat_dim must equal in_dim"):
+        SelectiveSSMSpiking(in_dim=8, state_dim=8, gate_hidden=4, readout_dim=4, feat_dim=4, direct_gates=True)
+
+
+def test_direct_gates_read_the_input_without_a_bottleneck():
+    core = SelectiveSSMSpiking(in_dim=8, state_dim=8, gate_hidden=4, readout_dim=4, feat_dim=8, direct_gates=True)
+    assert isinstance(core.feat, torch.nn.Identity) and isinstance(core.x_proj, torch.nn.Identity)
+    assert not list(core.feat.parameters()) and not list(core.x_proj.parameters())
+    seq = torch.randn(7, 2, 8)
+    core.reset_state(2)
+    out = core.forward_vectorized(seq)
+    assert out.shape == (7, 2, 4) and torch.isfinite(out).all()
+
+
+@pytest.mark.parametrize("direct_gates,unit_gain_state", [(True, False), (False, True), (True, True)])
+def test_conv_step_matches_forward_vectorized_with_new_options(direct_gates, unit_gain_state):
+    """The real-time step() path must still agree with the whole-sequence path under each option."""
+    core = SelectiveSSMSpikingWithConv(
+        in_dim=8,
+        state_dim=16,
+        gate_hidden=8,
+        readout_dim=8,
+        feat_dim=8,
+        use_z_gate=True,
+        direct_gates=direct_gates,
+        unit_gain_state=unit_gain_state,
+    )
+    with torch.no_grad():  # force the gates to spike so agreement is not a coincidence of constant gates
+        for gate in (core.gin, core.dt, core.z_gate):
+            gate.enc.weight.mul_(20.0)
+            gate.dec.bias.add_(0.5)
+    T, B = 12, 3
+    seq = torch.randn(T, B, 8)
+    core.reset_state(B)
+    vectorized = core.forward_vectorized(seq)
+    core.reset_state(B)
+    stepwise = torch.stack([core.step(seq[t], seq[t]) for t in range(T)], dim=0)
+    torch.testing.assert_close(vectorized, stepwise, atol=1e-5, rtol=1e-4)
+
+
+def test_gradients_flow_to_all_parameters_with_new_options():
+    core = SelectiveSSMSpikingWithConv(
+        in_dim=8, state_dim=16, gate_hidden=8, readout_dim=8, feat_dim=8, direct_gates=True, unit_gain_state=True
+    )
+    core.reset_state(2)
+    core.forward_vectorized(torch.randn(9, 2, 8)).sum().backward()
+    missing = [n for n, p in core.named_parameters() if p.grad is None]
+    assert not missing, f"no gradient for: {missing}"

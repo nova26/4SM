@@ -275,6 +275,54 @@ because `A`'s log-spacing already spans the full timescale range, so giving
 `dt` its own per-channel spread adds optimizer degrees of freedom without
 adding real diversity. Not adopted; `dt_bias` stays a single shared target.
 
+### High-dimensional inputs: `direct_gates`, `unit_gain_state`, `residual`
+
+**Status of the evidence: single-seed, short-run A/B tests on one regression task (below). The direction is
+consistent across them, but it has not been checked on this repo's own benchmarks (pMNIST, Selective Copying,
+TU Delft attitude), where the defaults are known to work. The options are opt-in for that reason.**
+
+The defaults assume a low-dimensional input (a pixel, a handful of IMU channels). Every gate (`gin`, `dt`,
+`B(x)`, `C(x)`, `z`) reads `xmix = tanh(x_proj(feat(x)))`, a vector of only `feat_dim` numbers (2-16 in the
+shipped configs). With a 6-channel IMU input that loses nothing, which is consistent with the TU Delft result.
+With a 256-d learned feature vector as input it does.
+
+Where this was found: regressing the waist angle of a robot arm (a continuous scalar) from event-camera
+features, where a plain LSTM of the same size reached about 3.4-4.7 deg validation MAE and the 4SM about
+8-9 deg. A re-implementation of the block's selective recurrence (same `phi = exp(a*dt)` parameterisation,
+scalar `gin` x softplus `B(x)`, low-rank `C(x)`, `z` gate, spiking gate readouts, `syn_alpha=0`) that reads
+the gates from the full input reached LSTM level, so the bottleneck was varied directly *in that
+re-implementation* (everything else fixed; validation MAE in degrees, deployed-reset / continuous):
+
+| gates read | MAE |
+|---|---|
+| the normalised input (256-d) | 4.84 / 4.87 |
+| `xmix` with 256 numbers | 5.67 / 4.80 |
+| `xmix` with 64 numbers | 7.23 / 6.69 |
+| `xmix` with 16 numbers | 8.11 / 7.05 |
+
+Other factors measured on the same task, smaller than the bottleneck: removing the residual bypass
+(about 1.5 deg, so the head cannot lean on the input path while the SSM learns slowly), and the state scale
+(`beta ~ dt` made the mean absolute state 12-60 against inputs of order 1; `unit_gain_state` brought it to
+about 1, worth about 0.8 deg on its own). Spiking versus continuous gates cost 0.5-1 deg at most once the
+smoothing below was off. Things ruled out: gates dead or saturated (firing rates 13-38%), a train/eval
+mismatch from the gate state resetting at chunk boundaries (error identical for chunk sizes 16-1200), and
+chunked versus continuous state hand-off.
+
+With `direct_gates`, `unit_gain_state` and `syn_alpha=0` together (spiking gates, `state_dim=16`), the real
+block went from 8.8 / 8.0 to 5.5 / 4.5 deg on that task (single seed, 500 steps; the baseline in that
+comparison had `state_dim=8`, so part of the gain is the larger state; a multi-seed equal-budget search
+against the LSTM baseline is under way and this section will be updated with it).
+
+`syn_alpha`: every gate output is smoothed by `new = alpha * old + (1 - alpha) * y`, a time constant of
+`1/(1 - alpha)` steps (5 at the default). On a task where the gates must react within a step or two it
+blurred the gates enough to cost about 4 deg in a stripped-down model. It did not by itself change the real
+block's result, so treat it as a setting to check, not a fix.
+
+Usage::
+
+    SpikingSSMBlock(d_model=256, state_dim=32, feat_dim=256,   # feat_dim == d_model for direct_gates
+                    direct_gates=True, unit_gain_state=True, residual=False, syn_alpha=0.0)
+
 ### Known rough edges
 
 - `state_dim=1` is now handled (`c_rank` floors at 1 instead of dividing by

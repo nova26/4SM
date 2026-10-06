@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Added (opt-in; defaults unchanged, checkpoints and existing results unaffected)
+
+Three flags for inputs that are high-dimensional, found while using the block on a regression task
+whose input is a 256-d learned feature vector (event-camera arm/head pose; details in the README section
+"High-dimensional inputs"). All default to the previous behaviour, parameter names and shapes are unchanged,
+and the 65 pre-existing tests pass unmodified.
+
+- `direct_gates=True` (`SelectiveSSMSpiking`, `SelectiveSSMSpikingWithConv`, `SpikingSSMBlock`,
+  `StackedSpikingSSM`): the gates (`gin`, `dt`, `B(x)`, `C(x)`, `z`) read `tanh` of the (already normalised)
+  input instead of `xmix`, which squeezes the input through `feat_dim` numbers. Requires `feat_dim == in_dim`
+  (`feat_dim == d_model` in the block); raises `ValueError` otherwise.
+- `unit_gain_state=True`: `beta = 1 - phi` instead of `beta ~ dt`, so the state is an exponential moving
+  average with unit steady-state gain rather than a sum with gain `~1/(1-phi)` (hundreds for slow channels).
+- `residual=False` (`SpikingSSMBlock`, `StackedSpikingSSM`): the block returns only the SSM branch, with no
+  bypass of the input.
+- 10 new tests: defaults reproduce the old numerics, `beta = 1 - phi` gives unit steady-state gain,
+  `direct_gates` validation, and `step()` still matches `forward_vectorized()` under every combination
+  with the gates forced to spike.
+
+Not changed, but worth knowing when choosing settings: `syn_alpha` (default 0.8) is an exponential
+moving average on every gate output, i.e. a ~5-step low-pass. It is already a constructor argument; for fast
+signals sampled at a fine step it delays the gates noticeably (see README).
+
 ## 0.2.0
 
 Extracted from `selectivespiking` at `ffd935f`, then substantially debugged.
