@@ -179,3 +179,37 @@ def test_stacked_spiking_ssm_streaming_matches_batched():
     stepwise = torch.stack(outs, dim=0)
 
     torch.testing.assert_close(batched, stepwise, atol=1e-5, rtol=1e-4)
+
+
+def test_residual_false_returns_only_the_ssm_branch():
+    """residual=True (default) is x + ssm(norm(x)); residual=False returns ssm(norm(x)) with no input bypass."""
+    d_model = 8
+    torch.manual_seed(2)
+    with_res = SpikingSSMBlock(d_model=d_model, state_dim=16, gate_hidden=8, feat_dim=8, dropout=0.0).eval()
+    torch.manual_seed(2)
+    no_res = SpikingSSMBlock(d_model=d_model, state_dim=16, gate_hidden=8, feat_dim=8, dropout=0.0, residual=False).eval()
+    x = torch.randn(9, 3, d_model)
+    with_res.reset_state(3)
+    no_res.reset_state(3)
+    out_res, out_no = with_res(x), no_res(x)
+    torch.testing.assert_close(out_res - x, out_no, atol=1e-6, rtol=1e-5)
+
+
+def test_block_and_stacked_accept_the_new_options_and_step_still_matches():
+    d_model = 8
+    block = SpikingSSMBlock(
+        d_model=d_model, state_dim=16, gate_hidden=8, feat_dim=d_model, dropout=0.0,
+        direct_gates=True, unit_gain_state=True, residual=False,
+    ).eval()
+    T, B = 10, 2
+    x = torch.randn(T, B, d_model)
+    block.reset_state(B)
+    vectorized = block(x)
+    block.reset_state(B)
+    stepwise = torch.stack([block.step(x[t]) for t in range(T)], dim=0)
+    torch.testing.assert_close(vectorized, stepwise, atol=1e-5, rtol=1e-4)
+    stacked = StackedSpikingSSM(
+        n_layers=2, d_model=d_model, state_dim=16, gate_hidden=8, feat_dim=d_model,
+        direct_gates=True, unit_gain_state=True, residual=False,
+    )
+    assert all(layer.ssm.direct_gates and layer.ssm.unit_gain_state and not layer.use_residual for layer in stacked.layers)

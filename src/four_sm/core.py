@@ -56,8 +56,17 @@ class SelectiveSSMSpiking(nn.Module):
         gate_enc_gain: float = 4.0,
         gate_enc_bias: float = 1.0,
         feature_gain: float = 3.0,
+        direct_gates: bool = False,
+        unit_gain_state: bool = False,
     ) -> None:
         super().__init__()
+        if direct_gates and feat_dim != in_dim:
+            raise ValueError(
+                f"direct_gates=True makes the gates read the input itself, so feat_dim must equal "
+                f"in_dim ({in_dim}); got feat_dim={feat_dim}."
+            )
+        self.direct_gates = bool(direct_gates)
+        self.unit_gain_state = bool(unit_gain_state)
         self.in_dim = in_dim
         self.N = state_dim
         self.dt_min, self.dt_max = dt_min, dt_max
@@ -69,25 +78,34 @@ class SelectiveSSMSpiking(nn.Module):
         self._init_selective_b(feat_dim)
         self._init_selective_c(feat_dim, c_hidden, c_rank)
 
-        self.feat = nn.Sequential(
-            nn.Linear(in_dim, feat_dim),
-            nn.SiLU(),
-            nn.Linear(feat_dim, feat_dim),
-            nn.SiLU(),
-        )
-        self.x_proj = nn.Linear(feat_dim, feat_dim, bias=True)
-        with torch.no_grad():
-            # PyTorch's default Linear init, compounded through feat's two
-            # layers, leaves `xmix = tanh(x_proj(feat(x)))` with std ~0.2 and
-            # essentially never engaging tanh's nonlinearity (measured: 0% of
-            # values exceed |x|=0.9). Every downstream selective mechanism
-            # (gin, dt, b_in, c_network) reads xmix, so this is the shared
-            # root of why they all start with a weak signal. Scaling x_proj
-            # (the last linear layer before tanh) raises xmix's std to ~0.5
-            # with negligible saturation, chosen by sweeping across seeds --
-            # see the README.
-            self.x_proj.weight.mul_(feature_gain)
-            self.x_proj.bias.mul_(feature_gain)
+        if self.direct_gates:
+            # Gates read tanh(input) with no learned bottleneck in between. The default
+            # path squeezes the input through `feat_dim` numbers, which loses the
+            # information the gates need when the input is high-dimensional (see README,
+            # "High-dimensional inputs"). The input is expected to be normalised already
+            # (SpikingSSMBlock applies a LayerNorm), so tanh keeps xmix in (-1, 1).
+            self.feat = nn.Identity()
+            self.x_proj = nn.Identity()
+        else:
+            self.feat = nn.Sequential(
+                nn.Linear(in_dim, feat_dim),
+                nn.SiLU(),
+                nn.Linear(feat_dim, feat_dim),
+                nn.SiLU(),
+            )
+            self.x_proj = nn.Linear(feat_dim, feat_dim, bias=True)
+            with torch.no_grad():
+                # PyTorch's default Linear init, compounded through feat's two
+                # layers, leaves `xmix = tanh(x_proj(feat(x)))` with std ~0.2 and
+                # essentially never engaging tanh's nonlinearity (measured: 0% of
+                # values exceed |x|=0.9). Every downstream selective mechanism
+                # (gin, dt, b_in, c_network) reads xmix, so this is the shared
+                # root of why they all start with a weak signal. Scaling x_proj
+                # (the last linear layer before tanh) raises xmix's std to ~0.5
+                # with negligible saturation, chosen by sweeping across seeds --
+                # see the README.
+                self.x_proj.weight.mul_(feature_gain)
+                self.x_proj.bias.mul_(feature_gain)
 
         self.gin = SpikingReadout(
             feat_dim,
@@ -195,7 +213,11 @@ class SelectiveSSMSpiking(nn.Module):
 
     def _discretize(self, a: torch.Tensor, dt: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         phi = torch.exp(a * dt).clamp(max=1 - 1e-6)
-        beta = safe_beta(a, dt)
+        # Default beta = (exp(a*dt) - 1) / a ~ dt is a *sum*: at steady state the state
+        # is about 1/(1 - phi) times the input, hundreds of times for slow channels.
+        # unit_gain_state uses beta = 1 - phi instead, an exponential moving average
+        # with unit steady-state gain.
+        beta = (1.0 - phi) if self.unit_gain_state else safe_beta(a, dt)
         return phi, beta
 
     def _compute_stateless_gates(self, xmix: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -364,6 +386,8 @@ class SelectiveSSMSpikingWithConv(SelectiveSSMSpiking):
         gate_enc_gain: float = 4.0,
         gate_enc_bias: float = 1.0,
         feature_gain: float = 3.0,
+        direct_gates: bool = False,
+        unit_gain_state: bool = False,
     ) -> None:
         super().__init__(
             in_dim=in_dim,
@@ -384,6 +408,8 @@ class SelectiveSSMSpikingWithConv(SelectiveSSMSpiking):
             gate_enc_gain=gate_enc_gain,
             gate_enc_bias=gate_enc_bias,
             feature_gain=feature_gain,
+            direct_gates=direct_gates,
+            unit_gain_state=unit_gain_state,
         )
         self.conv_kernel = conv_kernel
         self.use_z_gate = use_z_gate
