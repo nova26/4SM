@@ -7,7 +7,7 @@ Public API::
 """
 
 from .blocks import SpikingSSMBlock, StackedSpikingSSM
-from .core import SelectiveSSMSpiking, SelectiveSSMSpikingWithConv
+from .core import SelectiveSSMSpiking, SelectiveSSMSpikingWithConv, event_time_scale
 from .readout import SpikingReadout
 
 __version__ = "0.2.0"
@@ -18,4 +18,5 @@ __all__ = [
     "SpikingSSMBlock",
     "StackedSpikingSSM",
     "SpikingReadout",
+    "event_time_scale",
 ]

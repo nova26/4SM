@@ -4,7 +4,7 @@
 
 ### Added (opt-in; defaults unchanged, checkpoints and existing results unaffected)
 
-Three flags for inputs that are high-dimensional, found while using the block on a regression task
+Three flags for inputs that are high-dimensional, plus an event-driven clock (below), found while using the block on a regression task
 whose input is a 256-d learned feature vector (event-camera arm/head pose; details in the README section
 "High-dimensional inputs"). All default to the previous behaviour, parameter names and shapes are unchanged,
 and the 65 pre-existing tests pass unmodified.
@@ -20,6 +20,15 @@ and the 65 pre-existing tests pass unmodified.
 - 10 new tests: defaults reproduce the old numerics, `beta = 1 - phi` gives unit steady-state gain,
   `direct_gates` validation, and `step()` still matches `forward_vectorized()` under every combination
   with the gates forced to spike.
+
+- `time_scale` (optional argument of `step()`, `forward_vectorized()`, `SpikingSSMBlock.forward/step`,
+  `StackedSpikingSSM.forward_vectorized`; default `None` = unchanged) and the helper
+  `event_time_scale(activity, lo, hi, power)`: event-driven time. `dt` is multiplied by a per-step scale in
+  `[0, 1]`, so with no input activity the state is held instead of decaying (`phi = 1`, `beta = 0`). Fixes a
+  measured leak on event-camera input: the state's half-life in silence was 1.55 s (LSTMs of the same size
+  held for more than 8 s). 8 new tests (defaults reproduce the old numerics; scale 0 holds the state while the
+  default leaks; `step()` matches `forward_vectorized()` with random scales and a zero stretch; block/stack
+  plumbing; gradients; helper mapping and validation). The suite is now 83 tests.
 
 Not changed, but worth knowing when choosing settings: `syn_alpha` (default 0.8) is an exponential
 moving average on every gate output, i.e. a ~5-step low-pass. It is already a constructor argument; for fast

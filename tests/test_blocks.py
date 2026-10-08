@@ -213,3 +213,24 @@ def test_block_and_stacked_accept_the_new_options_and_step_still_matches():
         direct_gates=True, unit_gain_state=True, residual=False,
     )
     assert all(layer.ssm.direct_gates and layer.ssm.unit_gain_state and not layer.use_residual for layer in stacked.layers)
+
+
+def test_block_and_stack_accept_time_scale():
+    import pytest
+
+    d_model, T, B = 8, 9, 2
+    block = SpikingSSMBlock(d_model=d_model, state_dim=16, gate_hidden=8, feat_dim=8).eval()
+    x, ts = torch.randn(T, B, d_model), torch.rand(T, B)
+    block.reset_state(B)
+    base = block(x)
+    block.reset_state(B)
+    torch.testing.assert_close(block(x, torch.ones(T, B)), base)
+    block.reset_state(B)
+    vectorized = block(x, ts)
+    block.reset_state(B)
+    stepwise = torch.stack([block.step(x[t], ts[t]) for t in range(T)], dim=0)
+    torch.testing.assert_close(vectorized, stepwise, atol=1e-5, rtol=1e-4)
+    stack = StackedSpikingSSM(d_model=d_model, n_layers=2, state_dim=16, gate_hidden=8, feat_dim=8)
+    stack.reset_state(B)
+    out = stack.forward_vectorized(torch.randn(T, B, 1), ts)
+    assert out.shape == (T, B, d_model) and torch.isfinite(out).all()

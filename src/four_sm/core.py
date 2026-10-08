@@ -24,6 +24,20 @@ from .readout import SpikingReadout
 __all__ = ["SelectiveSSMSpiking", "SelectiveSSMSpikingWithConv"]
 
 
+def event_time_scale(
+    activity: torch.Tensor, lo: float, hi: float, power: float = 1.0
+) -> torch.Tensor:
+    """Map a non-negative per-step input activity to a time scale in ``[0, 1]`` for ``time_scale=``.
+
+    ``clip((activity - lo) / (hi - lo), 0, 1) ** power``: 0 at or below ``lo`` (no events, no time passes),
+    1 at or above ``hi`` (full time step). For an event camera ``activity`` is typically the summed absolute
+    feature of the window; choose ``lo``/``hi`` from the distribution of that sum over still and moving windows.
+    """
+    if not hi > lo:
+        raise ValueError(f"need hi > lo, got lo={lo}, hi={hi}")
+    return ((activity - lo) / (hi - lo)).clamp(0.0, 1.0) ** power
+
+
 class SelectiveSSMSpiking(nn.Module):
     """Selective diagonal SSM core.
 
@@ -220,6 +234,15 @@ class SelectiveSSMSpiking(nn.Module):
         beta = (1.0 - phi) if self.unit_gain_state else safe_beta(a, dt)
         return phi, beta
 
+    @staticmethod
+    def _scale_dt(dt: torch.Tensor, time_scale: torch.Tensor | None) -> torch.Tensor:
+        """Event-driven time: ``dt * time_scale`` with ``time_scale`` of shape ``[B]`` (or ``[B, 1]``) in ``[0, 1]``.
+        ``None`` (default) leaves ``dt`` unchanged. At scale 0, ``phi = 1`` and ``beta = 0``: the state is held.
+        """
+        if time_scale is None:
+            return dt
+        return dt * time_scale.reshape(-1, 1)
+
     def _compute_stateless_gates(self, xmix: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """B(x) and C(x): pure functions of ``xmix`` with no recurrent memory.
 
@@ -250,6 +273,7 @@ class SelectiveSSMSpiking(nn.Module):
         c_low_rank_t: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
+        time_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """One recurrent update given this timestep's already-batched,
         memoryless quantities (``u_vec_t``, ``b_sel_t``, ``c_low_rank_t``,
@@ -264,7 +288,7 @@ class SelectiveSSMSpiking(nn.Module):
         README for a usage example.
         """
         gin_t, dt_t = self._compute_dynamic_gates(xmix_t)
-        phi_t, beta_t = self._discretize(a, dt_t)
+        phi_t, beta_t = self._discretize(a, self._scale_dt(dt_t, time_scale))
         Bx_t = b * b_sel_t * gin_t
         inj_t = beta_t * (Bx_t * u_vec_t)
         new_s = phi_t * self.s + inj_t
@@ -289,15 +313,20 @@ class SelectiveSSMSpiking(nn.Module):
         c_intermediate = torch.matmul(new_s, self.c_proj_left)
         return torch.matmul(c_intermediate * c_low_rank_t, self.c_proj_right)
 
-    def step(self, x_t: torch.Tensor, u_t: torch.Tensor) -> torch.Tensor:
-        """One recurrent update. ``x_t``/``u_t``: ``[B, in_dim]`` -> ``[B, readout_dim]``."""
+    def step(
+        self, x_t: torch.Tensor, u_t: torch.Tensor, time_scale: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """One recurrent update. ``x_t``/``u_t``: ``[B, in_dim]`` -> ``[B, readout_dim]``.
+
+        ``time_scale`` (optional, ``[B]`` in ``[0, 1]``): fraction of a time step that elapses; see
+        :func:`event_time_scale`. ``None`` keeps the previous behaviour."""
         a = -torch.exp(self.logA)
         f = self.feat(x_t)
         xmix = torch.tanh(self.x_proj(f))
 
         gin, dt = self._compute_dynamic_gates(xmix)
         b_sel, c_low_rank = self._compute_stateless_gates(xmix)
-        phi, beta = self._discretize(a, dt)
+        phi, beta = self._discretize(a, self._scale_dt(dt, time_scale))
 
         u_vec = self.u_proj(u_t)
         b = self.b.unsqueeze(0).expand_as(beta)
@@ -316,7 +345,9 @@ class SelectiveSSMSpiking(nn.Module):
             self.s.copy_(new_s)
         return torch.matmul(torch.matmul(new_s, self.c_proj_left) * c_low_rank, self.c_proj_right)
 
-    def forward_vectorized(self, seq: torch.Tensor) -> torch.Tensor:
+    def forward_vectorized(
+        self, seq: torch.Tensor, time_scale: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """Whole-sequence forward pass, equivalent to calling :meth:`step` ``T`` times.
 
         The memoryless parts (feature extraction, B(x), C(x)) are evaluated
@@ -329,6 +360,8 @@ class SelectiveSSMSpiking(nn.Module):
 
         Args:
             seq: ``[T, B, in_dim]`` input sequence.
+            time_scale: optional ``[T, B]`` in ``[0, 1]``, per-step fraction of a time step (see
+                :func:`event_time_scale`).
         Returns:
             ``[T, B, readout_dim]`` output sequence.
         """
@@ -352,7 +385,13 @@ class SelectiveSSMSpiking(nn.Module):
         outputs = torch.empty(T, B, self.readout_dim, device=device, dtype=seq.dtype)
         for t in range(T):
             outputs[t] = self._step_from_precomputed(
-                xmix_all[t], u_vec_all[t], b_sel_all[t], c_low_rank_all[t], a, b
+                xmix_all[t],
+                u_vec_all[t],
+                b_sel_all[t],
+                c_low_rank_all[t],
+                a,
+                b,
+                None if time_scale is None else time_scale[t],
             )
         return outputs
 
@@ -455,7 +494,9 @@ class SelectiveSSMSpikingWithConv(SelectiveSSMSpiking):
         # matches conv1d's expected (B, C, L) input directly.
         self._conv_buf = torch.zeros(batch_size, self.in_dim, self.conv_kernel, device=dev)
 
-    def step(self, x_t: torch.Tensor, u_t: torch.Tensor) -> torch.Tensor:
+    def step(
+        self, x_t: torch.Tensor, u_t: torch.Tensor, time_scale: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """One real-time recurrent update. ``x_t``/``u_t``: ``[B, in_dim]`` ->
         ``[B, readout_dim]``. O(1) in wall-clock cost regardless of how much
         history has already been seen -- unlike :meth:`forward_vectorized`,
@@ -497,14 +538,17 @@ class SelectiveSSMSpikingWithConv(SelectiveSSMSpiking):
         a = -torch.exp(self.logA)
         u_vec_t = self.u_proj(u_t)
         b = self.b.view(1, -1)
-        return self._step_from_precomputed(xmix_t, u_vec_t, b_sel_t, c_low_rank_t, a, b)
+        return self._step_from_precomputed(xmix_t, u_vec_t, b_sel_t, c_low_rank_t, a, b, time_scale)
 
-    def forward_vectorized(self, seq: torch.Tensor) -> torch.Tensor:
+    def forward_vectorized(
+        self, seq: torch.Tensor, time_scale: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """Whole-sequence forward pass; see :meth:`SelectiveSSMSpiking.forward_vectorized`
         for why the spiking gates are advanced one timestep at a time.
 
         Args:
             seq: ``[T, B, in_dim]`` input sequence.
+            time_scale: optional ``[T, B]`` in ``[0, 1]``; see :func:`event_time_scale`.
         Returns:
             ``[T, B, readout_dim]`` output sequence.
         """
@@ -533,7 +577,13 @@ class SelectiveSSMSpikingWithConv(SelectiveSSMSpiking):
         outputs = torch.empty(T, B, self.readout_dim, device=device, dtype=seq.dtype)
         for t in range(T):
             outputs[t] = self._step_from_precomputed(
-                xmix_all[t], u_vec_all[t], b_sel_all[t], c_low_rank_all[t], a, b
+                xmix_all[t],
+                u_vec_all[t],
+                b_sel_all[t],
+                c_low_rank_all[t],
+                a,
+                b,
+                None if time_scale is None else time_scale[t],
             )
         return outputs
 
@@ -545,8 +595,11 @@ class SelectiveSSMSpikingWithConv(SelectiveSSMSpiking):
         c_low_rank_t: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
+        time_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        y_t = super()._step_from_precomputed(xmix_t, u_vec_t, b_sel_t, c_low_rank_t, a, b)
+        y_t = super()._step_from_precomputed(
+            xmix_t, u_vec_t, b_sel_t, c_low_rank_t, a, b, time_scale
+        )
         if self.use_z_gate:
             z_t = torch.sigmoid(self.z_gate(xmix_t) / self.gate_temp)
             y_t = y_t * z_t
