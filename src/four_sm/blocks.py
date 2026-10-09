@@ -79,13 +79,14 @@ class SpikingSSMBlock(nn.Module):
     def reset_state(self, batch_size: int, device: torch.device | str | int | None = None) -> None:
         self.ssm.reset_state(batch_size, device)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """``x``: ``[T, B, d_model]`` -> ``[T, B, d_model]``."""
-        x_ssm = self.dropout(self.ssm.forward_vectorized(self.norm(x)))
+    def forward(self, x: torch.Tensor, time_scale: torch.Tensor | None = None) -> torch.Tensor:
+        """``x``: ``[T, B, d_model]`` -> ``[T, B, d_model]``. ``time_scale``: optional ``[T, B]`` in ``[0, 1]``
+        (event-driven time, see :func:`four_sm.event_time_scale`)."""
+        x_ssm = self.dropout(self.ssm.forward_vectorized(self.norm(x), time_scale))
         return x + x_ssm if self.use_residual else x_ssm
 
-    def step(self, x_t: torch.Tensor) -> torch.Tensor:
-        """``x_t``: ``[B, d_model]`` -> ``[B, d_model]``. O(1) real-time
+    def step(self, x_t: torch.Tensor, time_scale: torch.Tensor | None = None) -> torch.Tensor:
+        """``x_t``: ``[B, d_model]`` -> ``[B, d_model]``. ``time_scale``: optional ``[B]`` in ``[0, 1]``. O(1) real-time
         counterpart to :meth:`forward` -- see
         :meth:`SelectiveSSMSpikingWithConv.step`. Call :meth:`reset_state`
         once per episode (not once per tick) before the first call.
@@ -95,7 +96,7 @@ class SpikingSSMBlock(nn.Module):
         only match deterministically when dropout is a no-op, same as any
         other eval-vs-train distinction in this codebase."""
         normed_t = self.norm(x_t)
-        x_ssm = self.dropout(self.ssm.step(normed_t, normed_t))
+        x_ssm = self.dropout(self.ssm.step(normed_t, normed_t, time_scale))
         return x_t + x_ssm if self.use_residual else x_ssm
 
 
@@ -180,9 +181,12 @@ class StackedSpikingSSM(nn.Module):
         for layer in self._typed_layers():
             layer.reset_state(batch_size, device)
 
-    def forward_vectorized(self, seq: torch.Tensor) -> torch.Tensor:
-        """``seq``: ``[T, B, 1]`` raw scalar sequence -> ``[T, B, d_model]``."""
+    def forward_vectorized(
+        self, seq: torch.Tensor, time_scale: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """``seq``: ``[T, B, 1]`` raw scalar sequence -> ``[T, B, d_model]``. ``time_scale``: optional ``[T, B]``
+        in ``[0, 1]``, applied to every layer."""
         x = self.input_proj(seq)
         for layer in self._typed_layers():
-            x = layer(x)
+            x = layer(x, time_scale)
         return self.final_norm(x)

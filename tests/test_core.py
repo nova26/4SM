@@ -491,3 +491,95 @@ def test_gradients_flow_to_all_parameters_with_new_options():
     core.forward_vectorized(torch.randn(9, 2, 8)).sum().backward()
     missing = [n for n, p in core.named_parameters() if p.grad is None]
     assert not missing, f"no gradient for: {missing}"
+
+
+# --- event-driven time (time_scale) -----------------------------------------------------------------------------
+
+
+def _spiking_conv_core(**kw):
+    core = SelectiveSSMSpikingWithConv(in_dim=8, state_dim=16, gate_hidden=8, readout_dim=8, feat_dim=8, use_z_gate=True, **kw)
+    with torch.no_grad():  # force the gates to spike
+        for gate in (core.gin, core.dt, core.z_gate):
+            gate.enc.weight.mul_(20.0)
+            gate.dec.bias.add_(0.5)
+    return core
+
+
+def test_time_scale_none_and_ones_reproduce_the_default():
+    core = _spiking_conv_core()
+    seq = torch.randn(10, 3, 8)
+    core.reset_state(3)
+    base = core.forward_vectorized(seq)
+    core.reset_state(3)
+    ones = core.forward_vectorized(seq, torch.ones(10, 3))
+    torch.testing.assert_close(base, ones)
+
+
+@pytest.mark.parametrize("unit_gain_state", [False, True])
+def test_time_scale_zero_holds_the_state_while_the_default_leaks(unit_gain_state):
+    """With no input activity (scale 0) the state must not decay; with the default clock it does."""
+    core = SelectiveSSMSpiking(in_dim=4, state_dim=16, gate_hidden=8, readout_dim=4, feat_dim=4, unit_gain_state=unit_gain_state)
+    with torch.no_grad():
+        core.logA.fill_(0.0)  # a = -1: fast decay, so the leak is unmistakable
+        if core.u_proj.bias is not None:
+            core.u_proj.bias.zero_()  # otherwise silence still injects the bias and the state settles at a nonzero point
+    x = torch.randn(1, 4).abs() + 0.5
+    core.reset_state(1)
+    for _ in range(5):
+        core.step(x, x)
+    s_before = core.s.clone()
+    for _ in range(300):
+        core.step(torch.zeros(1, 4), torch.zeros(1, 4), time_scale=torch.zeros(1))
+    held = core.s.clone()
+    core.s.copy_(s_before)
+    for _ in range(300):
+        core.step(torch.zeros(1, 4), torch.zeros(1, 4))
+    leaked = core.s.clone()
+    assert (held - s_before).abs().max() <= 1e-3 * s_before.abs().max()  # phi is clamped at 1 - 1e-6 per step
+    assert leaked.abs().max() < 0.1 * s_before.abs().max()
+
+
+def test_time_scale_step_matches_forward_vectorized():
+    core = _spiking_conv_core(direct_gates=True, unit_gain_state=True)
+    T, B = 12, 3
+    seq = torch.randn(T, B, 8)
+    ts = torch.rand(T, B)
+    ts[4:7] = 0.0
+    core.reset_state(B)
+    vectorized = core.forward_vectorized(seq, ts)
+    core.reset_state(B)
+    stepwise = torch.stack([core.step(seq[t], seq[t], ts[t]) for t in range(T)], dim=0)
+    torch.testing.assert_close(vectorized, stepwise, atol=1e-5, rtol=1e-4)
+
+
+def test_time_scale_base_class_step_matches_forward_vectorized():
+    core = SelectiveSSMSpiking(in_dim=8, state_dim=16, gate_hidden=8, readout_dim=8, feat_dim=8)
+    with torch.no_grad():
+        for gate in (core.gin, core.dt):
+            gate.enc.weight.mul_(20.0)
+            gate.dec.bias.add_(0.5)
+    T, B = 10, 2
+    seq, ts = torch.randn(T, B, 8), torch.rand(T, B)
+    core.reset_state(B)
+    vectorized = core.forward_vectorized(seq, ts)
+    core.reset_state(B)
+    stepwise = torch.stack([core.step(seq[t], seq[t], ts[t]) for t in range(T)], dim=0)
+    torch.testing.assert_close(vectorized, stepwise, atol=1e-5, rtol=1e-4)
+
+
+def test_time_scale_gradients_reach_the_parameters():
+    core = _spiking_conv_core()
+    core.reset_state(2)
+    core.forward_vectorized(torch.randn(9, 2, 8), torch.rand(9, 2)).sum().backward()
+    missing = [n for n, p in core.named_parameters() if p.grad is None]
+    assert not missing, f"no gradient for: {missing}"
+
+
+def test_event_time_scale_mapping_and_validation():
+    from four_sm import event_time_scale
+
+    act = torch.tensor([0.0, 5.0, 10.0, 15.0, 20.0, 40.0])
+    torch.testing.assert_close(event_time_scale(act, 5.0, 20.0), torch.tensor([0.0, 0.0, 1 / 3, 2 / 3, 1.0, 1.0]))
+    torch.testing.assert_close(event_time_scale(act, 5.0, 20.0, power=2.0)[2], torch.tensor(1 / 9))
+    with pytest.raises(ValueError):
+        event_time_scale(act, 5.0, 5.0)

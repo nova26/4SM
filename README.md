@@ -277,9 +277,10 @@ adding real diversity. Not adopted; `dt_bias` stays a single shared target.
 
 ### High-dimensional inputs: `direct_gates`, `unit_gain_state`, `residual`
 
-**Status of the evidence: single-seed, short-run A/B tests on one regression task (below). The direction is
-consistent across them, but it has not been checked on this repo's own benchmarks (pMNIST, Selective Copying,
-TU Delft attitude), where the defaults are known to work. The options are opt-in for that reason.**
+**Status of the evidence: one regression task (below). The diagnosis tables are single-seed A/B tests; the
+final comparison against an LSTM is 4 seeds. None of it has been checked on this repo's own benchmarks (pMNIST,
+Selective Copying, TU Delft attitude), where the defaults are known to work. The options are opt-in for that
+reason.**
 
 The defaults assume a low-dimensional input (a pixel, a handful of IMU channels). Every gate (`gin`, `dt`,
 `B(x)`, `C(x)`, `z`) reads `xmix = tanh(x_proj(feat(x)))`, a vector of only `feat_dim` numbers (2-16 in the
@@ -310,18 +311,68 @@ chunked versus continuous state hand-off.
 
 With `direct_gates`, `unit_gain_state` and `syn_alpha=0` together (spiking gates, `state_dim=16`), the real
 block went from 8.8 / 8.0 to 5.5 / 4.5 deg on that task (single seed, 500 steps; the baseline in that
-comparison had `state_dim=8`, so part of the gain is the larger state; a multi-seed equal-budget search
-against the LSTM baseline is under way and this section will be updated with it).
+comparison had `state_dim=8`, so part of the gain is the larger state).
+
+**Where it ended up (arm waist angle from event-camera features, held-out test sequences, mean absolute error in
+degrees, mean +- std over 4 seeds, 2000 training steps, about 40k parameters in the recurrent core).**
+"Continuous" runs one long stream; "deployed" resets the state every 192 windows (the real-time setting).
+
+| model | continuous | deployed |
+|---|---|---|
+| LSTM, hidden 32 (37k) | 1.41 +- 0.09 | 2.35 +- 0.05 |
+| 4SM, original defaults | 1.81 +- 0.05 | 2.46 +- 0.08 |
+| 4SM, `direct_gates` + `unit_gain_state` + `residual=False` + `syn_alpha=0` + event-driven time (below), smooth gates | 1.49 +- 0.14 | 2.49 +- 0.06 |
+| same, spiking (LIF) gates | 1.49 +- 0.04 | 2.46 +- 0.04 |
+
+Configuration of the last two rows: one block, `state_dim=32`, `feat_dim=256` (= input width), `gate_hidden=8`,
+`dt_max=1.0`, `max_seq_len=100` (time-constant initialisation), selective `dt`, 2000 steps; the arm task's
+training script patches these in rather than using the constructor defaults, so a different task may want
+different values. The LSTM and the original-defaults row were tuned with the same random-search budget.
+
+So on this task the 4SM with these options is at the matched-size LSTM's level within seed noise
+(continuous +0.08, deployed +0.14 deg for the smooth-gate variant; the stds overlap), and the spiking gates cost
+nothing measurable. It is **not** better than the LSTM here: with a longer budget (4000 steps, 1 seed so far) the
+4SM reached 1.31 / 2.31, and an LSTM of the same budget is still being run, so no claim either way. A hyper-parameter
+search with an equal budget for both families, selected on validation, gave the LSTM the better best-trial
+(validation MAE 2.42 vs 2.83 at about 55k parameters).
 
 `syn_alpha`: every gate output is smoothed by `new = alpha * old + (1 - alpha) * y`, a time constant of
 `1/(1 - alpha)` steps (5 at the default). On a task where the gates must react within a step or two it
 blurred the gates enough to cost about 4 deg in a stripped-down model. It did not by itself change the real
 block's result, so treat it as a setting to check, not a fix.
 
+### Event-driven time: `time_scale`
+
+**Problem (measured).** The state decays by `phi = exp(a * dt)` every step, and `dt >= dt_min` always, so the
+state forgets even when nothing is happening. For inputs where "nothing" is a legitimate signal (an event
+camera looking at a motionless scene, so the feature vector is all zeros) that is a leak: after a pose was
+reached and the arm held still, the 4SM's output drifted back with a half-life of 1.55 s, while LSTMs of the same
+size held for more than 8 s (zero-feature windows, 10 ms steps). Drill-down on that task, each intervention on
+its own: removing the decay alone fixes it (no-decay holds for >8 s); holding the gates open does not (the
+live gates already close the write in silence); weight decay on `logA`/`dt_bias` is not the cause (half-life
+1.87 s / 1.37 s with it off); a pure-integrator channel with the summing update drifts instead (5-9 deg).
+
+**Fix.** Let the caller supply the clock. `step(x, u, time_scale=s)` and `forward_vectorized(seq, time_scale=S)`
+(also `SpikingSSMBlock.forward/step` and `StackedSpikingSSM.forward_vectorized`) multiply `dt` by `s` in
+`[0, 1]`. At `s = 0`, `phi = 1` and `beta = 0`: no decay and no write, the state is held (up to the
+`1 - 1e-6` clamp on `phi`). `event_time_scale(activity, lo, hi, power)` is a helper that maps a per-step input
+activity (for the arm: the summed absolute feature of the window) to `s`; `lo`/`hi` come from the activity
+distribution of still and moving windows (there: medians 10.5 and 29.8, `lo=6`, `hi=20`). The default
+`time_scale=None` changes nothing. In the arm task this gave a half-life of more than 8 s and is included in the
+last two rows of the table above.
+
+Caveats: the scale must come from the input (or something else the caller trusts), it is not learned; the
+activity statistics are task-specific; and `time_scale` is applied to `dt` after the `dt_min` clamp, so a model
+trained with it expects it at inference.
+
 Usage::
 
     SpikingSSMBlock(d_model=256, state_dim=32, feat_dim=256,   # feat_dim == d_model for direct_gates
                     direct_gates=True, unit_gain_state=True, residual=False, syn_alpha=0.0)
+    # event-driven time, activity = summed |feature| per window, seq: [T, B, d_model]
+    ts = event_time_scale(raw_features.abs().sum(-1), lo=6.0, hi=20.0)   # [T, B]
+    out = block(x, ts)            # whole sequence
+    y_t = block.step(x_t, ts[t])  # real time
 
 ### Known rough edges
 
