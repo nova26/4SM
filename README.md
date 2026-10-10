@@ -331,10 +331,14 @@ different values. The LSTM and the original-defaults row were tuned with the sam
 
 So on this task the 4SM with these options is at the matched-size LSTM's level within seed noise
 (continuous +0.08, deployed +0.14 deg for the smooth-gate variant; the stds overlap), and the spiking gates cost
-nothing measurable. It is **not** better than the LSTM here: with a longer budget (4000 steps, 1 seed so far) the
-4SM reached 1.31 / 2.31, and an LSTM of the same budget is still being run, so no claim either way. A hyper-parameter
-search with an equal budget for both families, selected on validation, gave the LSTM the better best-trial
-(validation MAE 2.42 vs 2.83 at about 55k parameters).
+nothing measurable. It is **not** better than the LSTM here, and with a longer budget the LSTM pulls ahead
+(4 seeds each, 4000 steps, same test set, continuous / deployed): 4SM 1.44 +- 0.08 / 2.33 +- 0.02 against LSTM
+h32 1.27 +- 0.08 / 2.02 +- 0.03 (an LSTM h64 at 2000 steps: 1.38 +- 0.07 / 2.22 +- 0.08, 3 seeds; a 4SM with
+`state_dim=64` at 2000 steps: 1.46 +- 0.07 / 2.51 +- 0.09). A hyper-parameter search with an equal budget for both
+families, selected on validation, also gave the LSTM the better best trial (validation MAE 2.42 vs 2.83 at about
+55k parameters). So the claim this README supports is "the options close most of the gap to a matched LSTM at
+2000 steps", not "the 4SM matches or beats an LSTM". On noisier input (dim lighting) and with more output joints the
+LSTM was ahead by a larger margin in follow-up experiments that are not part of this repository.
 
 `syn_alpha`: every gate output is smoothed by `new = alpha * old + (1 - alpha) * y`, a time constant of
 `1/(1 - alpha)` steps (5 at the default). On a task where the gates must react within a step or two it
